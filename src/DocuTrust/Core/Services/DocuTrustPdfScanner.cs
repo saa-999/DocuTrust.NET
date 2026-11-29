@@ -85,32 +85,49 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         if (rawThreat != null)
             return rawThreat;
 
+        // Every stream PdfPig decodes goes through the limiter, which refuses decompression bombs before the
+        // decoded bytes are allocated. Its verdict is checked after each PdfPig call because the lenient parser
+        // may swallow the exception and continue without the stream (which would hide its objects).
+        var limiter = new PdfDecodeLimiter(_limits);
         using var stream = file.OpenReadStream();
         PdfDocument pdf;
         try
         {
-            pdf = PdfDocument.Open(stream, new ParsingOptions());
+            pdf = PdfDocument.Open(stream, new ParsingOptions { FilterProvider = limiter });
         }
-        catch (PdfDocumentEncryptedException)
+        catch (PdfDocumentEncryptedException) when (limiter.Violation == null)
         {
             // The content could not be decrypted, so nothing was scanned: never report it clean.
             return new DocuTrustFileCheckResult { IsEncrypted = true, Message = "The PDF file is encrypted and cannot be scanned.", IsScanned = false, IsClean = false };
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            if (limiter.Violation is { } violation)
+                return LimitExceeded(violation);
             return new DocuTrustFileCheckResult { IsClean = false, Message = "A secure processing error occurred.", IsScanned = true };
         }
 
         using (pdf)
         {
-            var threat = InspectStructure(pdf, token);
-            if (threat != null)
-                return new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = pdf.IsEncrypted, Message = threat, IsScanned = true };
+            DocuTrustFileCheckResult result;
+            try
+            {
+                var threat = InspectStructure(pdf, token);
+                if (limiter.Violation is { } afterWalk)
+                    return LimitExceeded(afterWalk);
+                if (threat != null)
+                    return new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = pdf.IsEncrypted, Message = threat, IsScanned = true };
 
-            if (extract != null)
-                return extract(pdf);
+                result = extract != null
+                    ? extract(pdf)
+                    : new DocuTrustFileCheckResult { IsClean = true, IsEncrypted = pdf.IsEncrypted, Message = "The PDF file passed behavioral analysis.", IsScanned = true };
+            }
+            catch (Exception) when (limiter.Violation is { } violation)
+            {
+                return LimitExceeded(violation);
+            }
 
-            return new DocuTrustFileCheckResult { IsClean = true, IsEncrypted = pdf.IsEncrypted, Message = "The PDF file passed behavioral analysis.", IsScanned = true };
+            return limiter.Violation is { } afterExtract ? LimitExceeded(afterExtract) : result;
         }
     }
 
