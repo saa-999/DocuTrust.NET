@@ -63,14 +63,6 @@ internal sealed class PdfScanLimits
 
     public int MaxObjects { get; init; } = FileSize.MaxPdfObjects;
 
-    public long MaxStreamBytes { get; init; } = FileSize.MaxPdfStreamBytes;
-
-    public long MaxTotalDecodedBytes { get; init; } = FileSize.MaxTotalUncompressedBytes;
-
-    public int MaxCompressionRatio { get; init; } = FileSize.MaxCompressionRatio;
-
-    public long CompressionRatioThresholdBytes { get; init; } = FileSize.CompressionRatioThresholdBytes;
-
     public TimeSpan ScanTimeout { get; init; } = FileSize.DefaultScanTimeout;
 }
 
