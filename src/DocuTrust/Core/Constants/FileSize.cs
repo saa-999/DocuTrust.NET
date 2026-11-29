@@ -33,9 +33,6 @@ internal static class FileSize
     /// <summary>Most indirect objects the structural PDF walk visits before failing closed.</summary>
     public const int MaxPdfObjects = 200_000;
 
-    /// <summary>Most bytes one PDF stream (content, object or cross-reference stream) may decode to.</summary>
-    public const long MaxPdfStreamBytes = 64L * 1024 * 1024;
-
     /// <summary>Wall-clock budget for one content scan; exceeding it fails closed.</summary>
     public static readonly TimeSpan DefaultScanTimeout = TimeSpan.FromMinutes(2);
     
