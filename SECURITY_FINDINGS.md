@@ -99,6 +99,7 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 | DT-040 | Content scanners are internal; public API only checks magic bytes | Info | Open – Recommendation |
 | DT-041 | XML parsing: DTD/XXE settings | Info | Not an issue |
 | DT-042 | Thread safety of shared instances (other than the pool) | Info | Not an issue |
+| DT-043 | PDF decompression bomb: compressed streams decoded without size limits | High | Fixed |
 
 ---
 
@@ -566,6 +567,16 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 - Status: Not an issue
 - Commit: `92f45b7` (test only)
 
+### DT-043 — PDF decompression bomb: compressed streams decoded without size limits
+- Severity: High
+- CWE: CWE-409 (Improper Handling of Highly Compressed Data), CWE-400
+- Location: src/DocuTrust/Core/Services/DocuTrustPdfScanner.cs (`ScanCoreAsync`, `PdfDocument.Open` with default `ParsingOptions`)
+- Description: PdfPig decodes every filtered stream (object streams, cross-reference streams, page content streams, fonts, chained filters such as `[/FlateDecode /FlateDecode]`) into one in-memory buffer, with no size, budget or ratio limit. The 150 MB file-size cap does not bound the decoded size: Flate reaches about 1000:1, so a 150 MB upload can demand about 150 GB. The Office scanner has had these limits since DT-009; the PDF scanner had none. The structural walk resolves objects inside object streams and text extraction parses content streams, so both scan paths decode attacker data.
+- Attack scenario / PoC: a 1 MB PDF whose object stream (or page content stream) inflates to 1 GB of spaces. Before the fix, `ScanFileContentAsync` and `GetPageAsync` inflated the whole gigabyte and then reported the file as **clean** (`PdfDecompressionBombTests` failed 7 of 11 against the old code). A few concurrent uploads exhaust memory. RunLength (128:1) and LZW streams give the same result with different encodings.
+- Fix: New `PdfDecodeLimiter`, a PdfPig `IFilterProvider` passed through `ParsingOptions.FilterProvider`, wraps every filter and measures the decoded size **before** PdfPig decodes: Flate is inflated into a reused 80 KB buffer and counted (both zlib framings, the larger count wins); LZW and RunLength are counted from their codes without producing output; ASCIIHex/ASCII85 use their fixed bounds. A stream is refused when it exceeds `FileSize.MaxPdfStreamBytes` (64 MB), when the document exceeds the shared 256 MB budget (`MaxTotalUncompressedBytes`), or when a stream over 1 MB exceeds 100:1 (the same ratio rule as Office). Bitmap codecs that allocate from attacker-supplied dimensions (CCITTFax, JBIG2) are never needed to scan or extract text and are refused. Each check runs per filter stage, so chained filters are bounded at every layer. The first violation is recorded, and the scanner checks it after `PdfDocument.Open`, after the structural walk and after text extraction, because PdfPig's lenient parser can swallow the exception and continue without the stream (which would hide its objects). A violation returns `IsClean = false` with a constant message. Limits are configurable through the internal `PdfScanLimits`.
+- Regression test: PdfDecompressionBombTests.Scan_ObjectStreamBomb_FailsClosedWithoutInflating (1 GB bomb, allocation stays under 200 MB); PdfDecompressionBombTests.GetPage_ContentStreamBomb_FailsClosedWithoutInflating (single page and all pages); PdfDecompressionBombTests.GetPage_ChainedFlateBomb_FailsClosed; PdfDecompressionBombTests.GetPage_RunLengthBomb_FailsClosed; PdfDecompressionBombTests.Scan_TotalDecodedBudgetExceeded_FailsClosed; PdfDecompressionBombTests.Scan_ThreatInObjectStreamOverLimit_IsNotClean; PdfDecompressionBombTests.Scan_HighlyCompressedLargeStream_FailsClosed; PdfDecodeLimiterTests.Lzw_EstimateCoversActualOutput (the LZW count equals PdfPig's real output: a limit at the exact size passes, one byte less is refused); PdfDecodeLimiterTests.Lzw_Bomb_RefusedBeforeDecoding; PdfDecodeLimiterTests.Flate_ExactLimit_Passes_AndOneByteLess_IsRefused; PdfDecodeLimiterTests.BitmapCodecs_AreRefused; PdfDecodeLimiterTests.AfterViolation_EveryLaterDecodeIsRefused; no false positives: PdfDecompressionBombTests.GetPage_OrdinaryCompressedPdf_IsCleanAndExtractsText, GetPage_FlateCompressedObjectStream_IsClean, GetPage_ModestTextContentStream_IsClean (2 MB realistic content stream)
+- Status: Fixed
+
 ---
 
 ## Breaking changes / Recommendations
@@ -585,6 +596,7 @@ only XML doc comments were added). Package metadata (PackageId, Version, Authors
 | B6 | Scanners (internal API): `GetPageAsync` returns the scan verdict with `Page = null` when a file is not clean; non-Office input to the Office scanner is rejected; encrypted and timed-out scans report `IsScanned = false`; `IsEncrypted` is reported for decryptable encrypted PDFs. | DT-017, DT-019, DT-025, DT-039 |
 | B7 | More files are flagged: macro-enabled content types, every external relationship with a non-web scheme or UNC target, remote frames/sub-documents, `/AA` anywhere in a PDF, multimedia/RichMedia/3D/Screen annotations, SubmitForm, appended ZIPs, encrypted Office files, deep or cyclic action chains, and any limit or parse failure. | DT-009..DT-027 |
 | B8 | Test project: `xunit` 2.9.3 / `xunit.runner.visualstudio` 2.8.2. Library: `FileSignatures` 7.3.0, `PdfPig` 0.1.16. | DT-028, DT-035, DT-036 |
+| B9 | PDF scans fail closed on streams that decode beyond 64 MB, documents that decode beyond 256 MB in total, streams over 1 MB compressed beyond 100:1, and streams that would need the CCITTFax or JBIG2 bitmap codecs. | DT-043 |
 
 Recommendations (not implemented; additive or outside the library's scope):
 
@@ -630,6 +642,10 @@ Recommendations (not implemented; additive or outside the library's scope):
 - **Legacy Office:** detection is heuristic (keywords, stream names, encryption flags). XLM macros in BIFF8 `.xls`
   are not parsed. The CFB reader's loop guards (visited sets, iteration caps) were reviewed but deliberately not
   exercised with crafted cyclic files.
+- **PDF decoding cost:** the decompression limits bound memory, not CPU. Each Flate stream is inflated once to
+  measure it and again by PdfPig, so within the 256 MB budget a scan can spend up to about twice the inflation
+  time. Image filters other than CCITTFax/JBIG2 (DCT, JPX) are passed through unchanged; DocuTrust never asks
+  PdfPig for decoded image data.
 - **ZIP:** .NET 8's `ZipArchive` truncates inflation at the declared size (verified on runtime 8.0.31). DocuTrust
   does not rely on this: `BoundedReadStream` counts real bytes.
 - **Paths:** a local attacker who can swap a file between the `stat` and `open` calls (TOCTOU) can still present a
