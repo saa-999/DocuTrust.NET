@@ -121,7 +121,7 @@ internal static class ZipPreflight
         }
     }
 
-    internal const string Malformed = "Package is not a well-formed ZIP archive.";
+    private const string Malformed = "Package is not a well-formed ZIP archive.";
 
-    internal const string TooManyEntries = "Package contains excessive number of parts.";
+    private const string TooManyEntries = "Package contains excessive number of parts.";
 }

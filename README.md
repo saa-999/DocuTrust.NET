@@ -29,9 +29,9 @@ DocuTrust.NET is a .NET 8 library that identifies a file by its magic bytes and 
 
 - Detects the real file type from its signature with [FileSignatures](https://github.com/neilharvey/FileSignatures) and returns the MIME type and extension.
 - Validates ASP.NET Core uploads (`IFormFile`), any `Stream`, or a file on disk.
-- For uploads, also checks the client file name. A name whose extension differs from the expected type is rejected (aliases such as `jpg`/`jpeg` and `tif`/`tiff` are accepted). So are names with control characters or `:`, names with a folder path (`../`, `/`, `\`), Windows device names like `CON.pdf`, and names with a server script extension before the real one, like `shell.php.pdf`.
+- For uploads, also checks the client file name. A name whose extension differs from the expected type is rejected (aliases such as `jpg`/`jpeg` and `tif`/`tiff` are accepted), as are names with control characters or `:`.
 - Fails closed: an empty file or a missing expected extension never passes.
-- Rejects ZIP and OLE containers over 100 MB before parsing them, and ZIP files with more than 65,535 entries or an unreadable directory.
+- Rejects ZIP and OLE containers over 100 MB before parsing them.
 - For path-based checks, refuses empty files and anything that is not a regular file (FIFOs, devices) without opening it.
 - Restores the position of a seekable stream after validation.
 - Returns plain result objects. Only bad input (null arguments, missing files, read errors) throws, as `DocuTrustValidationException`.

@@ -18,11 +18,7 @@ var result = await _validator.ValidateFilePathAsync("path/to/file.pdf", ".pdf");
 - `expectedExtension` is required. An empty value returns `IsValid = false` (the detected type is still reported).
 - For uploads, the client file name must carry the expected extension when it has one (`invoice.pdf.exe` or
   `invoice.html` with PDF bytes are rejected; names without an extension such as `blob` are accepted).
-- The client file name must be a plain name. Folder paths (`../../x.pdf`, `/etc/x.pdf`, `\\host\share\x.pdf`),
-  Windows device names (`CON.pdf`, `nul.pdf`) and a script extension before the real one (`shell.php.pdf`) are
-  rejected. Still, store uploads under a name you generate.
-- ZIP (OOXML) and OLE containers larger than 100 MB are rejected before format inspection. ZIP files with more than
-  65,535 entries, or whose directory can't be read, are rejected too.
+- ZIP (OOXML) and OLE containers larger than 100 MB are rejected before format inspection.
 - `ValidateFileStreamAsync` restores your stream's position.
 - Paths are trusted input: canonicalise and confine them yourself (no traversal protection). FIFOs and other
   non-regular files are rejected without being opened.
