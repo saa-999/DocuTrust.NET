@@ -452,6 +452,10 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         if (name.Length == 0)
             return NameNotAllowed;
 
+        // "CON.pdf" or "nul.tar.pdf" opens a device on Windows instead of creating a file.
+        if (IsWindowsDeviceName(name))
+            return NameNotAllowed;
+
         var extension = Path.GetExtension(name);
         if (extension.Length <= 1)
             return null;
@@ -459,6 +463,21 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         return SameExtension(extension[1..], expectedExtension)
             ? null
             : "[DocuTrust] Validation failed: the file name extension does not match the expected type.";
+    }
+
+    private static readonly HashSet<string> WindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM\u00B9", "COM\u00B2", "COM\u00B3",
+        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT\u00B9", "LPT\u00B2", "LPT\u00B3",
+    };
+
+    // Windows looks at the part before the first dot, ignoring trailing spaces.
+    private static bool IsWindowsDeviceName(string name)
+    {
+        int dot = name.IndexOf('.');
+        var stem = (dot < 0 ? name : name[..dot]).TrimEnd(' ');
+        return WindowsDeviceNames.Contains(stem);
     }
 
     private const string NameNotAllowed = "[DocuTrust] Validation failed: the file name is not allowed.";

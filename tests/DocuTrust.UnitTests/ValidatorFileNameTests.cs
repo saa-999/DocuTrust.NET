@@ -38,8 +38,29 @@ public class ValidatorFileNameTests
         Assert.Contains("not allowed", result.Message);
     }
 
+    // DT-046: Windows opens a device instead of a file for these names, whatever the extension.
+    [Theory]
+    [InlineData("CON.pdf")]
+    [InlineData("nul.pdf")]
+    [InlineData("Aux.pdf")]
+    [InlineData("com1.pdf")]
+    [InlineData("LPT9.pdf")]
+    [InlineData("COM\u00B9.pdf")]
+    [InlineData("con .pdf")]
+    [InlineData("nul.tar.pdf")]
+    public async Task WindowsDeviceName_IsInvalid(string fileName)
+    {
+        var result = await Validate(fileName);
+
+        Assert.False(result.IsValid);
+        Assert.Contains("not allowed", result.Message);
+    }
+
     [Theory]
     [InlineData("report.pdf")]
+    [InlineData("console.pdf")]
+    [InlineData("com10.pdf")]
+    [InlineData("null.pdf")]
     [InlineData("annual report 2026.pdf")]
     [InlineData("تقرير.pdf")]
     [InlineData(".hidden.pdf")]
