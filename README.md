@@ -163,3 +163,8 @@ The .NET 8 SDK cannot read `DocuTrust.slnx` (that needs SDK 9.0.200 or later), s
 DocuTrust.NET is released under the [MIT License](LICENSE). It depends on [PdfPig](https://github.com/UglyToad/PdfPig) (Apache-2.0), [DocumentFormat.OpenXml](https://github.com/dotnet/Open-XML-SDK) (MIT) and [FileSignatures](https://github.com/neilharvey/FileSignatures) (MIT); see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 Built by Saud Saad Al-Rashidi ([sa3od34ki@gmail.com](mailto:sa3od34ki@gmail.com)). Source: https://github.com/saa-999/DocuTrust.NET
+
+
+
+> [!NOTE]
+> Development is paused for now because of my studies, so updates may be slow.
