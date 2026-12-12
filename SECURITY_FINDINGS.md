@@ -43,13 +43,10 @@ Empirical probes run before the fixes (scratch program, not committed):
 | --- | --- | --- | --- | --- |
 | Critical | 0 | 0 | 0 | 0 |
 | High | 13 | 13 | 0 | 0 |
-| Medium | 16 | 16 | 0 | 0 |
-| Low | 12 | 12 | 0 | 0 |
+| Medium | 13 | 13 | 0 | 0 |
+| Low | 11 | 11 | 0 | 0 |
 | Info | 5 | 1 | 3 | 1 |
-| **Total** | **46** | **42** | **3** | **1** |
-
-DT-044 to DT-047 were added in December 2026 on `fix/security-hardening-2026-12`, against `c71aca7`. DT-043 is
-not used here; it belongs to the PDF decompression change in PR #2, which was reverted.
+| **Total** | **42** | **38** | **3** | **1** |
 
 The custom pool (`DoucTrustMemoryPool`, `IMemoryPool`) is deleted. All buffering uses
 `ArrayPool<byte>.Shared` through `PooledChunkReader` (64 KB windows plus keyword overlap, explicit counts, one
@@ -102,10 +99,6 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 | DT-040 | Content scanners are internal; public API only checks magic bytes | Info | Open – Recommendation |
 | DT-041 | XML parsing: DTD/XXE settings | Info | Not an issue |
 | DT-042 | Thread safety of shared instances (other than the pool) | Info | Not an issue |
-| DT-044 | Validator lets ZipArchive load any number of directory records | Medium | Fixed |
-| DT-045 | Client file name may contain a folder path | Medium | Fixed |
-| DT-046 | Windows device names accepted as upload names | Low | Fixed |
-| DT-047 | Server script extension hidden before the real one (`shell.php.pdf`) | Medium | Fixed |
 
 ---
 
@@ -573,69 +566,6 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 - Status: Not an issue
 - Commit: `92f45b7` (test only)
 
-### DT-044 — Validator lets ZipArchive load any number of directory records
-- Severity: Medium
-- CWE: CWE-400, CWE-770
-- Location: src/DocuTrust/Core/Services/DocuTrustFileScanner.cs (all four public methods)
-- Description: FileSignatures opens every file that starts with `PK` as a `ZipArchive` to tell ZIP, DOCX, XLSX and
-  so on apart. `ZipArchive` creates an entry object for every central-directory record before it does anything
-  else. The 100 MB cap from DT-031 doesn't help much: a record can be 47 bytes.
-- Attack scenario / PoC: an 89 MB file with 2 million empty records pointing at one local header. One
-  `ValidateFileStreamAsync(stream, ".docx")` call took 3.4 s and allocated about 900 MB. A 30 MB upload (Kestrel's
-  default limit) still costs around 300 MB per request.
-- Fix: before format detection, the validator runs `ZipPreflight` (already used by the Office scanner) and refuses
-  ZIPs with more than 65,535 records. A ZIP whose end-of-directory record can't be read is refused too; before, it
-  came back as a valid `zip`.
-- Regression test: ValidatorZipDirectoryTests (stream, IFormFile and both path methods; unreadable ZIP; 1,000-entry
-  ZIP and a real DOCX still pass)
-- Status: Fixed
-- Commit: `359d67f`
-
-### DT-045 — Client file name may contain a folder path
-- Severity: Medium
-- CWE: CWE-22, CWE-434
-- Location: src/DocuTrust/Core/Services/DocuTrustFileScanner.cs (`CheckClientFileName`)
-- Description: only the part after the last `/` or `\` was checked, to allow the full paths old Internet Explorer
-  versions sent. So `../../wwwroot/report.pdf`, `/etc/cron.d/report.pdf` and `\\host\share\report.pdf` passed.
-  The README says not to use the client name, but plenty of apps do `Path.Combine(uploads, file.FileName)`, and a
-  "valid" result makes that look safe. Names made only of dots and spaces (`..`, `. .`) also passed.
-- Attack scenario / PoC: upload PDF bytes named `../../wwwroot/report.pdf` with `expectedExtension = ".pdf"` →
-  `IsValid = true`.
-- Fix: any `/` or `\` in the name fails validation, and so does a name that is empty after Windows trims trailing
-  dots and spaces.
-- Regression test: ValidatorFileNameTests.ClientNameWithFolderPath_IsInvalid;
-  ValidatorFileNameTests.ClientNameThatIsOnlyDotsOrSpaces_IsInvalid
-- Status: Fixed
-- Commit: `d936350`
-
-### DT-046 — Windows device names accepted as upload names
-- Severity: Low
-- CWE: CWE-67
-- Location: src/DocuTrust/Core/Services/DocuTrustFileScanner.cs (`CheckClientFileName`)
-- Description: `CON.pdf`, `nul.pdf`, `COM1.pdf` and similar passed. Windows maps these to devices whatever the
-  extension, so saving under that name writes to the device or hangs.
-- Attack scenario / PoC: upload a PDF named `CON.pdf` to an app on Windows that keeps the client name.
-- Fix: the part before the first dot, with trailing spaces removed, is compared to CON, PRN, AUX, NUL, CONIN$,
-  CONOUT$, COM0–9, LPT0–9 and the superscript variants.
-- Regression test: ValidatorFileNameTests.WindowsDeviceName_IsInvalid; ValidatorFileNameTests.PlainClientName_IsValid
-  (`console.pdf`, `null.pdf`, `com10.pdf` still pass)
-- Status: Fixed
-- Commit: `3c486fb`
-
-### DT-047 — Server script extension hidden before the real one
-- Severity: Medium
-- CWE: CWE-434
-- Location: src/DocuTrust/Core/Services/DocuTrustFileScanner.cs (`CheckClientFileName`)
-- Description: DT-030 compares only the last extension, so `shell.php.pdf` with PDF bytes passed. Apache's
-  `mod_mime` applies a handler for every extension in a name, so with `AddHandler application/x-httpd-php .php`
-  that file runs as PHP. A PDF can carry PHP code after its header and still be a valid PDF.
-- Attack scenario / PoC: upload a PDF containing `<?php ... ?>` named `shell.php.pdf`, then request it.
-- Fix: an inner part of the name that is a PHP, ASP.NET, JSP, ColdFusion, CGI/Perl/Python or SSI extension fails
-  validation. Other inner parts (`invoice.exe.pdf`, `v1.2.final.pdf`) still pass.
-- Regression test: ValidatorFileNameTests.HiddenServerScriptExtension_IsInvalid
-- Status: Fixed
-- Commit: `f56d32a`
-
 ---
 
 ## Breaking changes / Recommendations
@@ -655,9 +585,6 @@ only XML doc comments were added). Package metadata (PackageId, Version, Authors
 | B6 | Scanners (internal API): `GetPageAsync` returns the scan verdict with `Page = null` when a file is not clean; non-Office input to the Office scanner is rejected; encrypted and timed-out scans report `IsScanned = false`; `IsEncrypted` is reported for decryptable encrypted PDFs. | DT-017, DT-019, DT-025, DT-039 |
 | B7 | More files are flagged: macro-enabled content types, every external relationship with a non-web scheme or UNC target, remote frames/sub-documents, `/AA` anywhere in a PDF, multimedia/RichMedia/3D/Screen annotations, SubmitForm, appended ZIPs, encrypted Office files, deep or cyclic action chains, and any limit or parse failure. | DT-009..DT-027 |
 | B8 | Test project: `xunit` 2.9.3 / `xunit.runner.visualstudio` 2.8.2. Library: `FileSignatures` 7.3.0, `PdfPig` 0.1.16. | DT-028, DT-035, DT-036 |
-| B9 | `ValidateFileAsync` rejects client names with `/` or `\`, including full client paths such as `C:\Users\me\report.pdf`, and names made only of dots and spaces. | DT-045 |
-| B10 | `ValidateFileAsync` rejects Windows device names (`CON.pdf`) and names with a server script extension before the real one (`shell.php.pdf`). | DT-046, DT-047 |
-| B11 | All validator methods reject ZIPs with more than 65,535 entries, and ZIPs whose directory can't be read (these used to come back as `zip`). | DT-044 |
 
 Recommendations (not implemented; additive or outside the library's scope):
 
