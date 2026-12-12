@@ -460,10 +460,30 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         if (extension.Length <= 1)
             return null;
 
-        return SameExtension(extension[1..], expectedExtension)
-            ? null
-            : "[DocuTrust] Validation failed: the file name extension does not match the expected type.";
+        if (!SameExtension(extension[1..], expectedExtension))
+            return "[DocuTrust] Validation failed: the file name extension does not match the expected type.";
+
+        // Apache's mod_mime applies a handler for every extension in the name, not just the last one, so
+        // "shell.php.pdf" runs as PHP where "AddHandler ... .php" is used. Other inner parts ("invoice.exe.pdf",
+        // "v1.2.final.pdf") are fine.
+        var parts = name.Split('.');
+        for (int i = 1; i < parts.Length - 1; i++)
+        {
+            if (ServerScriptExtensions.Contains(parts[i]))
+                return "[DocuTrust] Validation failed: the file name contains a script extension.";
+        }
+
+        return null;
     }
+
+    private static readonly HashSet<string> ServerScriptExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "php", "php2", "php3", "php4", "php5", "php6", "php7", "php8", "pht", "phtm", "phtml", "phar", "phps",
+        "asp", "aspx", "asa", "asax", "ascx", "ashx", "asmx", "axd", "cer", "cshtml", "vbhtml",
+        "jsp", "jspx", "jspf", "jsw", "jsv",
+        "cfm", "cfml", "cfc", "cgi", "fcgi", "pl", "py",
+        "shtml", "shtm", "stm",
+    };
 
     private static readonly HashSet<string> WindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
     {

@@ -56,8 +56,31 @@ public class ValidatorFileNameTests
         Assert.Contains("not allowed", result.Message);
     }
 
+    // DT-047: Apache runs a handler for any extension in the name, so shell.php.pdf is executed as PHP on a
+    // server set up with "AddHandler application/x-httpd-php .php".
+    [Theory]
+    [InlineData("shell.php.pdf")]
+    [InlineData("shell.PHTML.pdf")]
+    [InlineData("shell.php5.pdf")]
+    [InlineData("shell.phar.pdf")]
+    [InlineData("shell.aspx.pdf")]
+    [InlineData("shell.jsp.pdf")]
+    [InlineData("shell.cgi.pdf")]
+    [InlineData("shell.shtml.pdf")]
+    [InlineData("a.php.b.pdf")]
+    public async Task HiddenServerScriptExtension_IsInvalid(string fileName)
+    {
+        var result = await Validate(fileName);
+
+        Assert.False(result.IsValid);
+        Assert.Contains("script extension", result.Message);
+    }
+
     [Theory]
     [InlineData("report.pdf")]
+    [InlineData("invoice.exe.pdf")]
+    [InlineData("v1.2.final.pdf")]
+    [InlineData("photos.php-notes.pdf")]
     [InlineData("console.pdf")]
     [InlineData("com10.pdf")]
     [InlineData("null.pdf")]
