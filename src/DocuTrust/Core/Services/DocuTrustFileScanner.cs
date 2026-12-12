@@ -1,8 +1,10 @@
+using System.Buffers;
 using Microsoft.AspNetCore.Http;
 using FileSignatures;
 using DocuTrust.Core.Abstractions;
 using DocuTrust.Core.Constants;
 using DocuTrust.Core.Models;
+using DocuTrust.Core.Scanning;
 using DocuTrust.Exceptions;
 
 namespace DocuTrust.Core.Services;
@@ -53,7 +55,7 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
             using var fileStream = OpenRegularFile(filePath, out var notRegular);
             if (fileStream == null)
                 return Task.FromResult(notRegular!);
-            if (OversizedContainer(fileStream, fileStream.Length) is { } tooLarge)
+            if (RefuseContainer(fileStream, fileStream.Length, token) is { } tooLarge)
                 return Task.FromResult(tooLarge);
             var format = _inspector.DetermineFileFormat(fileStream);
 
@@ -117,7 +119,7 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         long? originalPosition = fileStream.CanSeek ? fileStream.Position : null;
         try
         {
-            if (OversizedContainer(fileStream, fileStream.CanSeek ? fileStream.Length : 0) is { } tooLarge)
+            if (RefuseContainer(fileStream, fileStream.CanSeek ? fileStream.Length : 0, token) is { } tooLarge)
                 return Task.FromResult(tooLarge);
             var format = _inspector.DetermineFileFormat(fileStream);
 
@@ -188,7 +190,7 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
             using var fileStream = OpenRegularFile(filePath, out var notRegular);
             if (fileStream == null)
                 return Task.FromResult(notRegular!);
-            if (OversizedContainer(fileStream, fileStream.Length) is { } tooLarge)
+            if (RefuseContainer(fileStream, fileStream.Length, token) is { } tooLarge)
                 return Task.FromResult(tooLarge);
 
             var format = _inspector.DetermineFileFormat(fileStream);
@@ -247,7 +249,7 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         {
            
             using var fileStream = file.OpenReadStream();
-            if (OversizedContainer(fileStream, Math.Max(file.Length, fileStream.CanSeek ? fileStream.Length : 0)) is { } tooLarge)
+            if (RefuseContainer(fileStream, Math.Max(file.Length, fileStream.CanSeek ? fileStream.Length : 0), token) is { } tooLarge)
                 return Task.FromResult(tooLarge);
 
             var format = _inspector.DetermineFileFormat(fileStream);
@@ -357,10 +359,13 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
     /// FileSignatures parses ZIP (OOXML) and OLE/CFB candidates with ZipArchive and OpenMcdf to tell formats apart,
     /// so those containers are refused above <see cref="FileSize.MaxFileSizeBytes"/> before any parsing. Other
     /// formats only need their header and keep working at any size.
+    /// ZipArchive also creates an object for every central-directory record before anything else happens, so a
+    /// small archive full of empty records costs far more memory than its size. The records are counted first and
+    /// archives above <see cref="MaxZipEntries"/>, or whose directory cannot be read, are refused.
     /// </summary>
-    private static DocuTrustValidationResult? OversizedContainer(Stream stream, long length)
+    private static DocuTrustValidationResult? RefuseContainer(Stream stream, long length, CancellationToken token)
     {
-        if (length <= FileSize.MaxFileSizeBytes || !stream.CanSeek)
+        if (!stream.CanSeek)
             return null;
 
         long position = stream.Position;
@@ -377,11 +382,43 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         }
 
         header = header[..read];
-        bool container = header.StartsWith("PK"u8) || header.StartsWith(CompoundFileMagic);
-        return container
-            ? new DocuTrustValidationResult { IsValid = false, Message = "[DocuTrust] Validation failed: container file exceeds the size limit for format inspection." }
-            : null;
+        bool zip = header.StartsWith("PK"u8);
+        if (!zip && !header.StartsWith(CompoundFileMagic))
+            return null;
+
+        if (length > FileSize.MaxFileSizeBytes)
+            return new DocuTrustValidationResult { IsValid = false, Message = "[DocuTrust] Validation failed: container file exceeds the size limit for format inspection." };
+
+        if (!zip)
+            return null;
+
+        string? problem;
+        try
+        {
+            problem = ZipPreflight.Check(stream, MaxZipEntries, ArrayPool<byte>.Shared, token);
+        }
+        catch (EndOfStreamException)
+        {
+            problem = ZipPreflight.Malformed;
+        }
+        finally
+        {
+            stream.Position = position;
+        }
+
+        return problem switch
+        {
+            null => null,
+            ZipPreflight.TooManyEntries => new DocuTrustValidationResult { IsValid = false, Message = "[DocuTrust] Validation failed: the ZIP archive has too many entries." },
+            _ => new DocuTrustValidationResult { IsValid = false, Message = "[DocuTrust] Validation failed: the ZIP archive could not be read." },
+        };
     }
+
+    /// <summary>
+    /// Most central-directory records a ZIP may have before it is refused. 65,535 is the most a ZIP can hold without
+    /// Zip64; FileSignatures allocates about 30 MB to open an archive this size.
+    /// </summary>
+    internal const int MaxZipEntries = ushort.MaxValue;
 
     private static readonly string[][] ExtensionAliases =
     [
