@@ -49,7 +49,8 @@ public interface IDocuTrustFileValidator
     /// Windows a UNC path (<c>\\host\share</c>) makes the process authenticate to that host (NTLM credential leak).</para>
     /// <para>Targets that are empty or not regular files (FIFOs, character devices, most <c>/proc</c> entries) are
     /// rejected without being opened, because opening a FIFO blocks indefinitely.</para>
-    /// <para>ZIP and OLE containers larger than 100 MB are rejected before inspection.</para>
+    /// <para>ZIP and OLE containers larger than 100 MB, and ZIP files with more than 65,535 entries, are rejected
+    /// before inspection.</para>
     /// </remarks>
     /// <example>
     /// <code>
@@ -75,7 +76,8 @@ public interface IDocuTrustFileValidator
     /// cannot be read.
     /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="token"/> was already cancelled.</exception>
-    /// <remarks>ZIP and OLE containers larger than 100 MB are rejected before inspection.</remarks>
+    /// <remarks>ZIP and OLE containers larger than 100 MB, and ZIP files with more than 65,535 entries, are rejected
+    /// before inspection.</remarks>
     /// <example>
     /// <code>
     /// await using var stream = File.OpenRead(path);
@@ -133,8 +135,10 @@ public interface IDocuTrustFileValidator
     /// <exception cref="OperationCanceledException"><paramref name="token"/> was already cancelled.</exception>
     /// <remarks>
     /// Validation identifies the file type only: it does not scan content for macros or scripts. File names with
-    /// control characters or <c>':'</c> are rejected. ZIP and OLE containers larger than 100 MB are rejected before
-    /// inspection. Never store or serve an upload under the client-supplied name.
+    /// control characters or <c>':'</c>, a folder path (<c>'/'</c> or <c>'\'</c>), a Windows device name such as
+    /// <c>CON.pdf</c>, or a server script extension before the real one (<c>shell.php.pdf</c>) are rejected. ZIP and
+    /// OLE containers larger than 100 MB, and ZIP files with more than 65,535 entries, are rejected before inspection.
+    /// Never store or serve an upload under the client-supplied name.
     /// </remarks>
     /// <example>
     /// <code>
