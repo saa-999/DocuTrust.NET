@@ -437,16 +437,21 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         if (string.IsNullOrEmpty(fileName))
             return null;
 
-        // Old browsers send a full client path; only the last segment is the name.
-        var name = fileName[(fileName.LastIndexOfAny(['/', '\\']) + 1)..];
+        // A name is a name, not a path. Apps that join it to their upload folder would otherwise write wherever
+        // "../../", "/etc/..." or "\\host\share\..." points. Browsers have sent only the name for years.
+        if (fileName.IndexOfAny(['/', '\\']) >= 0)
+            return "[DocuTrust] Validation failed: the file name must not contain a folder path.";
 
         // Control characters (including NUL truncation) and ':' (NTFS alternate data streams, "evil.asp:.pdf")
         // make the stored name differ from the one validated here.
-        if (name.Any(c => char.IsControl(c) || c == ':'))
+        if (fileName.Any(c => char.IsControl(c) || c == ':'))
             return "[DocuTrust] Validation failed: the file name contains characters that are not allowed.";
 
-        // Windows drops trailing dots and spaces: "evil.html." is saved as "evil.html".
-        name = name.TrimEnd('.', ' ');
+        // Windows drops trailing dots and spaces: "evil.html." is saved as "evil.html", and ". ." becomes nothing.
+        var name = fileName.TrimEnd('.', ' ');
+        if (name.Length == 0)
+            return NameNotAllowed;
+
         var extension = Path.GetExtension(name);
         if (extension.Length <= 1)
             return null;
@@ -455,6 +460,8 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
             ? null
             : "[DocuTrust] Validation failed: the file name extension does not match the expected type.";
     }
+
+    private const string NameNotAllowed = "[DocuTrust] Validation failed: the file name is not allowed.";
 
     private static bool SameExtension(string actual, string expected)
     {

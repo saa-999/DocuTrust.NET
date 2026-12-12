@@ -67,7 +67,6 @@ public class ValidatorTests
     [InlineData("REPORT.PDF")]
     [InlineData("invoice.exe.pdf")]
     [InlineData("blob")]
-    [InlineData("C:\\Users\\someone\\report.pdf")]
     public async Task ValidateFileAsync_AcceptableClientName_IsValid(string fileName)
     {
         var result = await new DocuTrustFileScanner().ValidateFileAsync(TestFiles.FormFile(Pdf, fileName), ".pdf");
