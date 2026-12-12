@@ -1,8 +1,10 @@
+using System.Buffers;
 using Microsoft.AspNetCore.Http;
 using FileSignatures;
 using DocuTrust.Core.Abstractions;
 using DocuTrust.Core.Constants;
 using DocuTrust.Core.Models;
+using DocuTrust.Core.Scanning;
 using DocuTrust.Exceptions;
 
 namespace DocuTrust.Core.Services;
@@ -53,7 +55,7 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
             using var fileStream = OpenRegularFile(filePath, out var notRegular);
             if (fileStream == null)
                 return Task.FromResult(notRegular!);
-            if (OversizedContainer(fileStream, fileStream.Length) is { } tooLarge)
+            if (RefuseContainer(fileStream, fileStream.Length, token) is { } tooLarge)
                 return Task.FromResult(tooLarge);
             var format = _inspector.DetermineFileFormat(fileStream);
 
@@ -117,7 +119,7 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         long? originalPosition = fileStream.CanSeek ? fileStream.Position : null;
         try
         {
-            if (OversizedContainer(fileStream, fileStream.CanSeek ? fileStream.Length : 0) is { } tooLarge)
+            if (RefuseContainer(fileStream, fileStream.CanSeek ? fileStream.Length : 0, token) is { } tooLarge)
                 return Task.FromResult(tooLarge);
             var format = _inspector.DetermineFileFormat(fileStream);
 
@@ -188,7 +190,7 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
             using var fileStream = OpenRegularFile(filePath, out var notRegular);
             if (fileStream == null)
                 return Task.FromResult(notRegular!);
-            if (OversizedContainer(fileStream, fileStream.Length) is { } tooLarge)
+            if (RefuseContainer(fileStream, fileStream.Length, token) is { } tooLarge)
                 return Task.FromResult(tooLarge);
 
             var format = _inspector.DetermineFileFormat(fileStream);
@@ -247,7 +249,7 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         {
            
             using var fileStream = file.OpenReadStream();
-            if (OversizedContainer(fileStream, Math.Max(file.Length, fileStream.CanSeek ? fileStream.Length : 0)) is { } tooLarge)
+            if (RefuseContainer(fileStream, Math.Max(file.Length, fileStream.CanSeek ? fileStream.Length : 0), token) is { } tooLarge)
                 return Task.FromResult(tooLarge);
 
             var format = _inspector.DetermineFileFormat(fileStream);
@@ -357,10 +359,13 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
     /// FileSignatures parses ZIP (OOXML) and OLE/CFB candidates with ZipArchive and OpenMcdf to tell formats apart,
     /// so those containers are refused above <see cref="FileSize.MaxFileSizeBytes"/> before any parsing. Other
     /// formats only need their header and keep working at any size.
+    /// ZipArchive also creates an object for every central-directory record before anything else happens, so a
+    /// small archive full of empty records costs far more memory than its size. The records are counted first and
+    /// archives above <see cref="MaxZipEntries"/>, or whose directory cannot be read, are refused.
     /// </summary>
-    private static DocuTrustValidationResult? OversizedContainer(Stream stream, long length)
+    private static DocuTrustValidationResult? RefuseContainer(Stream stream, long length, CancellationToken token)
     {
-        if (length <= FileSize.MaxFileSizeBytes || !stream.CanSeek)
+        if (!stream.CanSeek)
             return null;
 
         long position = stream.Position;
@@ -377,11 +382,43 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         }
 
         header = header[..read];
-        bool container = header.StartsWith("PK"u8) || header.StartsWith(CompoundFileMagic);
-        return container
-            ? new DocuTrustValidationResult { IsValid = false, Message = "[DocuTrust] Validation failed: container file exceeds the size limit for format inspection." }
-            : null;
+        bool zip = header.StartsWith("PK"u8);
+        if (!zip && !header.StartsWith(CompoundFileMagic))
+            return null;
+
+        if (length > FileSize.MaxFileSizeBytes)
+            return new DocuTrustValidationResult { IsValid = false, Message = "[DocuTrust] Validation failed: container file exceeds the size limit for format inspection." };
+
+        if (!zip)
+            return null;
+
+        string? problem;
+        try
+        {
+            problem = ZipPreflight.Check(stream, MaxZipEntries, ArrayPool<byte>.Shared, token);
+        }
+        catch (EndOfStreamException)
+        {
+            problem = ZipPreflight.Malformed;
+        }
+        finally
+        {
+            stream.Position = position;
+        }
+
+        return problem switch
+        {
+            null => null,
+            ZipPreflight.TooManyEntries => new DocuTrustValidationResult { IsValid = false, Message = "[DocuTrust] Validation failed: the ZIP archive has too many entries." },
+            _ => new DocuTrustValidationResult { IsValid = false, Message = "[DocuTrust] Validation failed: the ZIP archive could not be read." },
+        };
     }
+
+    /// <summary>
+    /// Most central-directory records a ZIP may have before it is refused. 65,535 is the most a ZIP can hold without
+    /// Zip64; FileSignatures allocates about 30 MB to open an archive this size.
+    /// </summary>
+    internal const int MaxZipEntries = ushort.MaxValue;
 
     private static readonly string[][] ExtensionAliases =
     [
@@ -400,24 +437,70 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         if (string.IsNullOrEmpty(fileName))
             return null;
 
-        // Old browsers send a full client path; only the last segment is the name.
-        var name = fileName[(fileName.LastIndexOfAny(['/', '\\']) + 1)..];
+        // A name is a name, not a path. Apps that join it to their upload folder would otherwise write wherever
+        // "../../", "/etc/..." or "\\host\share\..." points. Browsers have sent only the name for years.
+        if (fileName.IndexOfAny(['/', '\\']) >= 0)
+            return "[DocuTrust] Validation failed: the file name must not contain a folder path.";
 
         // Control characters (including NUL truncation) and ':' (NTFS alternate data streams, "evil.asp:.pdf")
         // make the stored name differ from the one validated here.
-        if (name.Any(c => char.IsControl(c) || c == ':'))
+        if (fileName.Any(c => char.IsControl(c) || c == ':'))
             return "[DocuTrust] Validation failed: the file name contains characters that are not allowed.";
 
-        // Windows drops trailing dots and spaces: "evil.html." is saved as "evil.html".
-        name = name.TrimEnd('.', ' ');
+        // Windows drops trailing dots and spaces: "evil.html." is saved as "evil.html", and ". ." becomes nothing.
+        var name = fileName.TrimEnd('.', ' ');
+        if (name.Length == 0)
+            return NameNotAllowed;
+
+        // "CON.pdf" or "nul.tar.pdf" opens a device on Windows instead of creating a file.
+        if (IsWindowsDeviceName(name))
+            return NameNotAllowed;
+
         var extension = Path.GetExtension(name);
         if (extension.Length <= 1)
             return null;
 
-        return SameExtension(extension[1..], expectedExtension)
-            ? null
-            : "[DocuTrust] Validation failed: the file name extension does not match the expected type.";
+        if (!SameExtension(extension[1..], expectedExtension))
+            return "[DocuTrust] Validation failed: the file name extension does not match the expected type.";
+
+        // Apache's mod_mime applies a handler for every extension in the name, not just the last one, so
+        // "shell.php.pdf" runs as PHP where "AddHandler ... .php" is used. Other inner parts ("invoice.exe.pdf",
+        // "v1.2.final.pdf") are fine.
+        var parts = name.Split('.');
+        for (int i = 1; i < parts.Length - 1; i++)
+        {
+            if (ServerScriptExtensions.Contains(parts[i]))
+                return "[DocuTrust] Validation failed: the file name contains a script extension.";
+        }
+
+        return null;
     }
+
+    private static readonly HashSet<string> ServerScriptExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "php", "php2", "php3", "php4", "php5", "php6", "php7", "php8", "pht", "phtm", "phtml", "phar", "phps",
+        "asp", "aspx", "asa", "asax", "ascx", "ashx", "asmx", "axd", "cer", "cshtml", "vbhtml",
+        "jsp", "jspx", "jspf", "jsw", "jsv",
+        "cfm", "cfml", "cfc", "cgi", "fcgi", "pl", "py",
+        "shtml", "shtm", "stm",
+    };
+
+    private static readonly HashSet<string> WindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM\u00B9", "COM\u00B2", "COM\u00B3",
+        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT\u00B9", "LPT\u00B2", "LPT\u00B3",
+    };
+
+    // Windows looks at the part before the first dot, ignoring trailing spaces.
+    private static bool IsWindowsDeviceName(string name)
+    {
+        int dot = name.IndexOf('.');
+        var stem = (dot < 0 ? name : name[..dot]).TrimEnd(' ');
+        return WindowsDeviceNames.Contains(stem);
+    }
+
+    private const string NameNotAllowed = "[DocuTrust] Validation failed: the file name is not allowed.";
 
     private static bool SameExtension(string actual, string expected)
     {
