@@ -15,11 +15,11 @@
 
 <p align="center">
   <a href="assets/docutrust-promo.mp4">
-    <img src="assets/docutrust-preview.gif" alt="DocuTrust.NET promo" width="720">
+    <img src="assets/docutrust-preview.gif" alt="DocuTrust.NET 1.2.0 release video" width="640">
   </a>
+  <br>
+  <sub>Click the preview to watch the full video.</sub>
 </p>
-
-
 
 ## What is DocuTrust.NET?
 
