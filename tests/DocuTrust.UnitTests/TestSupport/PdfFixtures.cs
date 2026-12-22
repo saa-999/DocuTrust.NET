@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text;
 
 namespace DocuTrust.Tests.TestSupport;
@@ -58,7 +59,9 @@ internal static class PdfFixtures
     /// object stream is P+1 and compressed objects are P+2 onwards. Stream bodies are invisible to the raw scan,
     /// so anything found in compressed objects proves the structural walk.
     /// </summary>
-    public static byte[] BuildWithObjectStream(IReadOnlyList<string> plain, IReadOnlyList<string> compressed)
+    /// <param name="encode">Optional encoder for the object stream data; <paramref name="filter"/> names it in the dictionary.</param>
+    public static byte[] BuildWithObjectStream(IReadOnlyList<string> plain, IReadOnlyList<string> compressed,
+        Func<byte[], byte[]>? encode = null, string? filter = null)
     {
         var file = new MemoryStream();
         void Write(string text) => file.Write(Encoding.Latin1.GetBytes(text));
@@ -79,9 +82,14 @@ internal static class PdfFixtures
             header.Append($"{streamNumber + 1 + j} {bodies.Length} ");
             bodies.Append(compressed[j]).Append('\n');
         }
-        string objStmData = header.ToString() + bodies;
+        var objStmData = Encoding.Latin1.GetBytes(header.ToString() + bodies);
+        if (encode != null)
+            objStmData = encode(objStmData);
+        string filterEntry = filter == null ? "" : $"/Filter {filter} ";
         offsets.Add(file.Length);
-        Write($"{streamNumber} 0 obj\n<< /Type /ObjStm /N {compressed.Count} /First {header.Length} /Length {objStmData.Length} >>\nstream\n{objStmData}\nendstream\nendobj\n");
+        Write($"{streamNumber} 0 obj\n<< /Type /ObjStm /N {compressed.Count} /First {header.Length} {filterEntry}/Length {objStmData.Length} >>\nstream\n");
+        file.Write(objStmData);
+        Write("\nendstream\nendobj\n");
 
         int xrefNumber = streamNumber + compressed.Count + 1;
         var rows = new MemoryStream();
@@ -104,5 +112,91 @@ internal static class PdfFixtures
         file.Write(rowBytes);
         Write($"\nendstream\nendobj\nstartxref\n{xrefOffset}\n%%EOF\n");
         return file.ToArray();
+    }
+
+    /// <summary>
+    /// zlib-compresses <paramref name="prefix"/> followed by <paramref name="padding"/> copies of
+    /// <paramref name="padByte"/> without materialising the padding (a decompression bomb when padding is large).
+    /// </summary>
+    public static byte[] Flate(byte[] prefix, long padding = 0, byte padByte = (byte)' ')
+    {
+        var output = new MemoryStream();
+        using (var zlib = new ZLibStream(output, CompressionLevel.SmallestSize, leaveOpen: true))
+        {
+            zlib.Write(prefix);
+            var chunk = new byte[1 << 20];
+            Array.Fill(chunk, padByte);
+            for (long left = padding; left > 0; left -= chunk.Length)
+                zlib.Write(chunk, 0, (int)Math.Min(chunk.Length, left));
+        }
+        return output.ToArray();
+    }
+
+    /// <summary>A one-page PDF whose page content stream is <paramref name="encoded"/> with the given /Filter entry.</summary>
+    public static byte[] WithContentStream(byte[] encoded, string filter)
+        => WithPage("/Contents 4 0 R", $"<< /Length {encoded.Length} /Filter {filter} >>\nstream\n{Encoding.Latin1.GetString(encoded)}\nendstream");
+}
+
+/// <summary>PDF LZWDecode encoder (ISO 32000-1 §7.4.4, EarlyChange 1) for test data.</summary>
+internal static class LzwEncoder
+{
+    public static byte[] Encode(byte[] data)
+    {
+        const int ClearTable = 256, EndOfData = 257;
+        var output = new MemoryStream();
+        long bitBuffer = 0;
+        int bitCount = 0, codeBits = 9, next = 258;
+        var table = new Dictionary<string, int>();
+
+        void Emit(int code)
+        {
+            bitBuffer = (bitBuffer << codeBits) | (uint)code;
+            bitCount += codeBits;
+            while (bitCount >= 8)
+            {
+                output.WriteByte((byte)(bitBuffer >> (bitCount - 8)));
+                bitCount -= 8;
+            }
+        }
+
+        void Reset()
+        {
+            table.Clear();
+            for (int i = 0; i < 256; i++)
+                table[((char)i).ToString()] = i;
+            next = 258;
+            codeBits = 9;
+        }
+
+        Emit(ClearTable);
+        Reset();
+        string current = "";
+        foreach (byte b in data)
+        {
+            string extended = current + (char)b;
+            if (table.ContainsKey(extended))
+            {
+                current = extended;
+                continue;
+            }
+
+            Emit(table[current]);
+            table[extended] = next++;
+            // The decoder adds each entry one code later, so it widens one code later than the encoder's count.
+            if (next >= (1 << codeBits) && codeBits < 12)
+                codeBits++;
+            if (next >= 4095)
+            {
+                Emit(ClearTable);
+                Reset();
+            }
+            current = ((char)b).ToString();
+        }
+        if (current.Length > 0)
+            Emit(table[current]);
+        Emit(EndOfData);
+        if (bitCount > 0)
+            output.WriteByte((byte)(bitBuffer << (8 - bitCount)));
+        return output.ToArray();
     }
 }
