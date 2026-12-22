@@ -1,4 +1,3 @@
-using UglyToad.PdfPig;
 using UglyToad.PdfPig.Core;
 using UglyToad.PdfPig.Tokens;
 
@@ -15,18 +14,19 @@ internal static class PdfStructureWalker
     private const int MaxInlineDepth = 64;
 
     // Subtrees that cannot hold actions (content streams, fonts, images, tagged-structure trees) are not followed:
-    // they hold most of a file's bytes and objects, and readers never execute actions found there.
+    // they hold most of a file's bytes and objects, and readers never execute actions found there. Dangerous names
+    // in them are still found: PdfRawScanner covers plain objects and PdfObjectStreamScanner compressed ones.
     private static readonly HashSet<string> SkippedKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "Contents", "Resources", "Thumb", "Metadata", "StructTreeRoot",
         "FontFile", "FontFile2", "FontFile3", "ToUnicode", "CIDToGIDMap",
     };
 
-    public static string? FindThreat(PdfDocument pdf, CancellationToken token, int maxObjects)
+    public static string? FindThreat(DictionaryToken catalog, PdfObjectResolver resolver, CancellationToken token, int maxObjects)
     {
         var visited = new HashSet<IndirectReference>();
         var pending = new Stack<(IToken Token, int Depth)>();
-        pending.Push((pdf.Structure.Catalog.CatalogDictionary, 0));
+        pending.Push((catalog, 0));
         int objects = 0;
         long steps = 0;
 
@@ -46,17 +46,17 @@ internal static class PdfStructureWalker
                         break;
                     if (++objects > maxObjects)
                         return "PDF object graph exceeds the inspection limits.";
-                    if (Resolve(pdf, reference.Data) is { } resolved)
+                    if (resolver.Resolve(reference) is { } resolved)
                         pending.Push((resolved, 0));
                     break;
 
                 case StreamToken stream:
-                    if (Visit(stream.StreamDictionary, depth, pending) is { } streamThreat)
+                    if (Visit(stream.StreamDictionary, resolver, depth, pending) is { } streamThreat)
                         return streamThreat;
                     break;
 
                 case DictionaryToken dictionary:
-                    if (Visit(dictionary, depth, pending) is { } threat)
+                    if (Visit(dictionary, resolver, depth, pending) is { } threat)
                         return threat;
                     break;
 
@@ -69,9 +69,9 @@ internal static class PdfStructureWalker
         return null;
     }
 
-    private static string? Visit(DictionaryToken dictionary, int depth, Stack<(IToken Token, int Depth)> pending)
+    private static string? Visit(DictionaryToken dictionary, PdfObjectResolver resolver, int depth, Stack<(IToken Token, int Depth)> pending)
     {
-        if (PdfThreatRules.Inspect(dictionary) is { } threat)
+        if (PdfThreatRules.Inspect(dictionary, resolver) is { } threat)
             return threat;
 
         foreach (var (key, value) in dictionary.Data)
@@ -80,19 +80,5 @@ internal static class PdfStructureWalker
                 pending.Push((value, depth + 1));
         }
         return null;
-    }
-
-    private static IToken? Resolve(PdfDocument pdf, IndirectReference reference)
-    {
-        try
-        {
-            return pdf.Structure.GetObject(reference)?.Data;
-        }
-        catch (InvalidOperationException ex) when (ex.Message.StartsWith("Could not find the object", StringComparison.Ordinal))
-        {
-            // ISO 32000-1 §7.3.10: a reference to an undefined object is the null object, not an error.
-            // Any other parse failure propagates and the scan fails closed.
-            return null;
-        }
     }
 }

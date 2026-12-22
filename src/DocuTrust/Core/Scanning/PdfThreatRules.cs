@@ -46,72 +46,69 @@ internal static class PdfThreatRules
         ["3D"] = "Active annotation (/3D) detected.",
     };
 
-    private static readonly HashSet<string> SafeUriSchemes = new(StringComparer.Ordinal) { "http", "https", "mailto" };
-
-    /// <summary>Returns a constant threat message for the first rule the dictionary breaks, or null.</summary>
-    public static string? Inspect(DictionaryToken dictionary)
+    /// <summary>
+    /// Returns a constant threat message for the first rule the dictionary breaks, or null. Values that decide a
+    /// verdict are resolved first, so storing them in their own object does not hide them.
+    /// </summary>
+    public static string? Inspect(DictionaryToken dictionary, PdfObjectResolver resolver)
     {
         foreach (var (key, value) in dictionary.Data)
         {
             if (DangerousKeys.TryGetValue(key, out var keyThreat))
                 return keyThreat;
 
-            if (key.Equals("S", StringComparison.OrdinalIgnoreCase) && NameOf(value) is { } action)
+            var threat = key.ToUpperInvariant() switch
             {
-                if (DangerousActions.TryGetValue(action, out var actionThreat))
-                    return actionThreat;
-                if (action.Equals("URI", StringComparison.OrdinalIgnoreCase) && IsDangerousUri(dictionary))
-                    return "URI action with a script, file, UNC or non-web scheme detected.";
-            }
-            else if (key.Equals("Subtype", StringComparison.OrdinalIgnoreCase) && NameOf(value) is { } subtype
-                     && DangerousSubtypes.TryGetValue(subtype, out var subtypeThreat))
-            {
-                return subtypeThreat;
-            }
-            else if (key.Equals("Type", StringComparison.OrdinalIgnoreCase)
-                     && string.Equals(NameOf(value), "EmbeddedFile", StringComparison.OrdinalIgnoreCase))
-            {
-                return "Embedded file stream detected.";
-            }
+                "S" => ActionThreat(NameOf(resolver.Resolve(value)), dictionary),
+                "SUBTYPE" => NameOf(resolver.Resolve(value)) is { } subtype ? DangerousSubtypes.GetValueOrDefault(subtype) : null,
+                "TYPE" when string.Equals(NameOf(resolver.Resolve(value)), "EmbeddedFile", StringComparison.OrdinalIgnoreCase)
+                    => "Embedded file stream detected.",
+                "URI" => UriThreat(resolver.Resolve(value)),
+                "BASE" when TextOf(resolver.Resolve(value)) is { } baseUri && LinkRules.Classify(baseUri) != LinkThreat.None
+                    => "Document base URI turns relative links into file or script targets.",
+                "F" or "UF" when TextOf(resolver.Resolve(value)) is { } path && LinkRules.Classify(path) == LinkThreat.NetworkPath
+                    => "File specification on a network share (NTLM credential-leak risk) detected.",
+                _ => null,
+            };
+            if (threat != null)
+                return threat;
         }
         return null;
     }
 
-    private static string? NameOf(IToken? token) => token switch
+    private static string? ActionThreat(string? type, DictionaryToken action)
     {
-        NameToken name => name.Data,
+        if (type == null)
+            return null;
+        if (DangerousActions.TryGetValue(type, out var threat))
+            return threat;
+        // A thread action normally jumps inside the document; with /F it opens another file.
+        if (type.Equals("Thread", StringComparison.OrdinalIgnoreCase) && action.Data.Keys.Any(k => k.Equals("F", StringComparison.OrdinalIgnoreCase)))
+            return "Remote resource action (/Thread to another file) detected.";
+        return null;
+    }
+
+    private static string? UriThreat(IToken? value)
+    {
+        switch (value)
+        {
+            case null:                // a missing object is the null object: there is no target
+            case DictionaryToken:     // the catalog's /URI dictionary; its /Base is checked on its own
+                return null;
+            default:
+                // Anything that is not text cannot be checked, so it is refused as well.
+                return TextOf(value) is { } uri && LinkRules.Classify(uri) == LinkThreat.None
+                    ? null
+                    : "URI action with a script, file, UNC or non-web scheme detected.";
+        }
+    }
+
+    private static string? NameOf(IToken? token) => token is NameToken name ? name.Data : TextOf(token);
+
+    private static string? TextOf(IToken? token) => token switch
+    {
         StringToken text => text.Data,
+        HexToken hex => hex.Data,
         _ => null,
     };
-
-    private static bool IsDangerousUri(DictionaryToken action)
-    {
-        var uri = action.Data.FirstOrDefault(kv => kv.Key.Equals("URI", StringComparison.OrdinalIgnoreCase)).Value switch
-        {
-            StringToken text => text.Data,
-            HexToken hex => hex.Data,
-            null => null,
-            _ => string.Empty, // not a string (e.g. an indirect stream): cannot be validated, fail closed
-        };
-        if (uri == null)
-            return false;
-
-        var target = new string(uri.Where(c => !char.IsWhiteSpace(c) && !char.IsControl(c)).ToArray());
-        if (target.Length == 0 && uri.Length > 0)
-            return true;
-        if (target.StartsWith(@"\\", StringComparison.Ordinal) || target.StartsWith("//", StringComparison.Ordinal))
-            return true;
-
-        int colon = target.IndexOf(':');
-        if (colon <= 0)
-            return false; // relative URI, resolved against the document base
-
-        var scheme = target[..colon];
-        bool isScheme = char.IsAsciiLetter(scheme[0]) && scheme.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '-' or '.');
-        if (!isScheme)
-            return false; // e.g. "page.html?x=a:b" is relative
-
-        // Single letters are drive letters ("C:\..."): a local file path.
-        return !SafeUriSchemes.Contains(scheme.ToLowerInvariant());
-    }
 }

@@ -126,6 +126,10 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
             {
                 return LimitExceeded(violation);
             }
+            catch (ScanLimitExceededException ex)
+            {
+                return LimitExceeded(ex.Message);
+            }
 
             return limiter.Violation is { } afterExtract ? LimitExceeded(afterExtract) : result;
         }
@@ -134,22 +138,23 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
     private string? InspectStructure(PdfDocument pdf, CancellationToken token)
     {
         var catalog = pdf.Structure.Catalog.CatalogDictionary;
+        var resolver = new PdfObjectResolver(pdf);
 
-        if (ScanCatalogActions(catalog, pdf, out string actionMessage, token))
+        if (ScanCatalogActions(catalog, resolver, out string actionMessage, token))
             return actionMessage;
 
-        if (catalog.TryGet(NameToken.Names, out IToken? namesToken) && IsNamesDictionaryMalicious(namesToken, pdf, out string namesMessage, token))
+        if (catalog.TryGet(NameToken.Names, out IToken? namesToken) && IsNamesDictionaryMalicious(namesToken, resolver, out string namesMessage))
             return namesMessage;
 
         if (catalog.TryGet(NameToken.Create("AA"), out IToken? _))
             return "Suspicious Additional Actions (/AA) detected in catalog.";
 
-        if (catalog.TryGet(NameToken.Create("AcroForm"), out IToken? acroFormToken) && IsAcroFormSuspicious(acroFormToken, pdf, out string formMessage, token))
+        if (catalog.TryGet(NameToken.Create("AcroForm"), out IToken? acroFormToken) && IsAcroFormSuspicious(acroFormToken, resolver, out string formMessage, token))
             return $"Suspicious content in AcroForm: {formMessage}";
 
         // Every object reachable from the catalog (pages, annotations, outlines, name trees, fields, objects in
         // compressed object streams) — without parsing page content streams.
-        return PdfStructureWalker.FindThreat(pdf, token, _limits.MaxObjects);
+        return PdfStructureWalker.FindThreat(catalog, resolver, token, _limits.MaxObjects);
     }
 
     /// <summary>Extracts words with limits on page count, glyphs per page and total characters (all fail closed).</summary>
@@ -234,13 +239,13 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
             : new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = scanner.SawEncrypt, Message = threat, IsScanned = true };
     }
 
-    private bool ScanCatalogActions(DictionaryToken catalog, PdfDocument pdf, out string message, CancellationToken token)
+    private static bool ScanCatalogActions(DictionaryToken catalog, PdfObjectResolver resolver, out string message, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         message = string.Empty;
         if (catalog.TryGet(NameToken.OpenAction, out IToken? openAction))
         {
-            if (IsActionMalicious(openAction, pdf, out message, token))
+            if (IsActionMalicious(openAction, resolver, out message, token))
             {
                 message = $"Malicious OpenAction: {message}";
                 return true;
@@ -253,7 +258,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
     /// Walks an action and its <c>/Next</c> chain (a single action or an array of actions, ISO 32000-1 §12.6.2)
     /// iteratively. Exceeding the depth limit or revisiting an object (a cycle) is treated as malicious.
     /// </summary>
-    private bool IsActionMalicious(IToken root, PdfDocument pdf, out string message, CancellationToken cancellationToken)
+    private static bool IsActionMalicious(IToken root, PdfObjectResolver resolver, out string message, CancellationToken cancellationToken)
     {
         message = string.Empty;
         var pending = new Stack<(IToken Token, int Depth)>();
@@ -277,12 +282,12 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
                 return true;
             }
 
-            var actionDict = ResolveToDictionary(current, pdf, cancellationToken);
+            var actionDict = resolver.ResolveDictionary(current);
             if (actionDict == null)
                 continue;
 
             // Covers every dangerous /S type, /URI schemes and a /JS key without /S.
-            if (PdfThreatRules.Inspect(actionDict) is { } threat)
+            if (PdfThreatRules.Inspect(actionDict, resolver) is { } threat)
             {
                 message = threat;
                 return true;
@@ -290,7 +295,8 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
 
             if (actionDict.TryGet(NameToken.Create("Next"), out IToken? next))
             {
-                if (next is ArrayToken nextActions)
+                // The array itself may be stored in its own object.
+                if (resolver.Resolve(next) is ArrayToken nextActions)
                 {
                     foreach (var item in nextActions.Data)
                         pending.Push((item, depth + 1));
@@ -305,11 +311,10 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         return false;
     }
 
-    private bool IsNamesDictionaryMalicious(IToken token, PdfDocument pdf, out string message, CancellationToken cancellationToken)
+    private static bool IsNamesDictionaryMalicious(IToken token, PdfObjectResolver resolver, out string message)
     {
-        cancellationToken.ThrowIfCancellationRequested();
         message = string.Empty;
-        var namesDict = ResolveToDictionary(token, pdf, cancellationToken);
+        var namesDict = resolver.ResolveDictionary(token);
         if (namesDict == null) return false;
 
         if (namesDict.TryGet(NameToken.EmbeddedFiles, out _))
@@ -327,15 +332,15 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         return false;
     }
 
-    private bool IsAcroFormSuspicious(IToken token, PdfDocument pdf, out string message, CancellationToken cancellationToken)
+    private static bool IsAcroFormSuspicious(IToken token, PdfObjectResolver resolver, out string message, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         message = string.Empty;
-        var acroForm = ResolveToDictionary(token, pdf, cancellationToken);
+        var acroForm = resolver.ResolveDictionary(token);
         if (acroForm == null)
             return false;
 
-        if (PdfThreatRules.Inspect(acroForm) is { } formThreat)
+        if (PdfThreatRules.Inspect(acroForm, resolver) is { } formThreat)
         {
             message = formThreat;
             return true;
@@ -347,7 +352,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         // Fields (and their /Kids) carry keystroke/format/validate/calculate scripts in /AA even without a widget.
         var pending = new Stack<(IToken Token, int Depth)>();
         var visited = new HashSet<UglyToad.PdfPig.Core.IndirectReference>();
-        if (Resolve(fieldsToken, pdf) is ArrayToken roots)
+        if (resolver.Resolve(fieldsToken) is ArrayToken roots)
             foreach (var field in roots.Data)
                 pending.Push((field, 0));
 
@@ -364,19 +369,19 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
             if (current is IndirectReferenceToken reference && !visited.Add(reference.Data))
                 continue;
 
-            var field = ResolveToDictionary(current, pdf, cancellationToken);
+            var field = resolver.ResolveDictionary(current);
             if (field == null)
                 continue;
 
-            if (PdfThreatRules.Inspect(field) is { } fieldThreat)
+            if (PdfThreatRules.Inspect(field, resolver) is { } fieldThreat)
             {
                 message = fieldThreat;
                 return true;
             }
-            if (field.TryGet(NameToken.A, out IToken? action) && IsActionMalicious(action, pdf, out message, cancellationToken))
+            if (field.TryGet(NameToken.A, out IToken? action) && IsActionMalicious(action, resolver, out message, cancellationToken))
                 return true;
 
-            if (field.TryGet(NameToken.Kids, out IToken? kidsToken) && Resolve(kidsToken, pdf) is ArrayToken kids)
+            if (field.TryGet(NameToken.Kids, out IToken? kidsToken) && resolver.Resolve(kidsToken) is ArrayToken kids)
                 foreach (var kid in kids.Data)
                     pending.Push((kid, depth + 1));
         }
@@ -384,34 +389,4 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
     }
 
     private const int MaxFormFields = 100_000;
-
-    private static IToken? Resolve(IToken token, PdfDocument pdf)
-        => token is IndirectReferenceToken reference ? pdf.Structure.GetObject(reference.Data).Data : token;
-
-    private DictionaryToken? ResolveToDictionary(IToken token, PdfDocument pdf, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        try
-        {
-            if (token is DictionaryToken d) return d;
-            if (token is IndirectReferenceToken r)
-            {
-                var obj = pdf.Structure.GetObject(r.Data);
-                if (obj.Data is DictionaryToken dict) return dict;
-                // The stream bytes are already in memory once GetObject returns, and the declared /Length is
-                // attacker-controlled: always inspect the dictionary instead of skipping "large" objects.
-                if (obj.Data is StreamToken stream)
-                    return stream.StreamDictionary;
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            throw new DocuTrustValidationException("Error resolving PDF token to dictionary.", ex);
-        }
-        return null;
-    }
 }
