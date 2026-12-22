@@ -28,18 +28,43 @@ internal static class LinkRules
     /// <summary>Schemes that open a browser, a mail client or a dialler and nothing else.</summary>
     private static readonly string[] SafeSchemes = ["http", "https", "mailto", "tel"];
 
+    /// <summary>The rule for links a person follows: only the safe schemes and relative links pass.</summary>
     public static LinkThreat Classify(string target)
     {
-        var threat = ClassifyLiteral(target);
-        if (threat != LinkThreat.None || !target.Contains('%'))
-            return threat;
-
-        // "%5C%5Chost%5Cshare" and "file%3A//host" become dangerous once the reader decodes them.
-        var head = target.Length > MaxHead * 3 ? target[..(MaxHead * 3)] : target;
-        return ClassifyLiteral(Uri.UnescapeDataString(head));
+        var threat = Judge(Read(target));
+        return threat == LinkThreat.None && target.Contains('%') ? Judge(Read(Decode(target))) : threat;
     }
 
-    private static LinkThreat ClassifyLiteral(string target)
+    /// <summary>True for a network share or any URI, http included; a path on a local drive is neither.</summary>
+    public static bool IsRemote(string target) => Matches(target, static r => r.IsNetworkPath || r.Scheme is { Length: > 1 });
+
+    /// <summary>True for a file on a network share: a UNC path or a <c>file:</c> URI.</summary>
+    public static bool IsNetworkFile(string target)
+        => Matches(target, static r => r.IsNetworkPath || "file".Equals(r.Scheme, StringComparison.OrdinalIgnoreCase));
+
+    private static bool Matches(string target, Func<Reading, bool> test)
+        => test(Read(target)) || (target.Contains('%') && test(Read(Decode(target))));
+
+    /// <summary>"%5C%5Chost%5Cshare" and "file%3A//host" become dangerous once the reader decodes them.</summary>
+    private static string Decode(string target)
+        => Uri.UnescapeDataString(target.Length > MaxHead * 3 ? target[..(MaxHead * 3)] : target);
+
+    private static LinkThreat Judge(Reading reading)
+    {
+        if (reading.IsNetworkPath)
+            return LinkThreat.NetworkPath;
+        if (reading.IsInvisible)
+            return LinkThreat.Scheme; // nothing to judge, yet something is there
+        // A single letter is a drive ("C:\..."), which is not a safe scheme either.
+        return reading.Scheme == null || SafeSchemes.Contains(reading.Scheme, StringComparer.OrdinalIgnoreCase)
+            ? LinkThreat.None
+            : LinkThreat.Scheme;
+    }
+
+    /// <summary>What the beginning of a target says about where it leads.</summary>
+    private readonly record struct Reading(bool IsNetworkPath, bool IsInvisible, string? Scheme);
+
+    private static Reading Read(string target)
     {
         Span<char> buffer = stackalloc char[MaxHead];
         int length = 0;
@@ -54,21 +79,16 @@ internal static class LinkRules
 
         var head = buffer[..length];
         if (head.IsEmpty)
-            return target.Length == 0 ? LinkThreat.None : LinkThreat.Scheme; // only invisible characters
+            return new Reading(false, IsInvisible: target.Length > 0, null);
 
-        // "\\host", "//host", "/\host" and "\/host" all reach the same share; "\name" is a local path.
+        // "\\host", "//host", "/\host" and "\/host" all reach the same share. One backslash is refused as well:
+        // no web link starts with it, and it may be what is left of an escaped pair.
         if (head[0] == '\\' || (head.Length > 1 && head[0] == '/' && head[1] is '/' or '\\'))
-            return LinkThreat.NetworkPath;
+            return new Reading(IsNetworkPath: true, false, null);
 
+        // Otherwise relative, for example "page.html?x=a:b" or "#Sheet1!A1".
         int colon = head.IndexOf(':');
-        if (colon <= 0 || !IsScheme(head[..colon]))
-            return LinkThreat.None; // relative, for example "page.html?x=a:b" or "#Sheet1!A1"
-
-        // A single letter is a drive ("C:\..."), which is not a safe scheme either.
-        foreach (var safe in SafeSchemes)
-            if (head[..colon].Equals(safe, StringComparison.OrdinalIgnoreCase))
-                return LinkThreat.None;
-        return LinkThreat.Scheme;
+        return new Reading(false, false, colon > 0 && IsScheme(head[..colon]) ? head[..colon].ToString() : null);
     }
 
     private static bool IsScheme(ReadOnlySpan<char> text)
