@@ -146,7 +146,8 @@ internal static class LzwEncoder
         var output = new MemoryStream();
         long bitBuffer = 0;
         int bitCount = 0, codeBits = 9, next = 258;
-        var table = new Dictionary<string, int>();
+        // Keyed by (code of the prefix, next byte): O(1) per byte, however long the matched run gets.
+        var table = new Dictionary<(int Prefix, byte Next), int>();
 
         void Emit(int code)
         {
@@ -162,26 +163,28 @@ internal static class LzwEncoder
         void Reset()
         {
             table.Clear();
-            for (int i = 0; i < 256; i++)
-                table[((char)i).ToString()] = i;
             next = 258;
             codeBits = 9;
         }
 
         Emit(ClearTable);
         Reset();
-        string current = "";
+        int current = -1; // code of the longest match so far; a single byte is its own code
         foreach (byte b in data)
         {
-            string extended = current + (char)b;
-            if (table.ContainsKey(extended))
+            if (current < 0)
             {
-                current = extended;
+                current = b;
+                continue;
+            }
+            if (table.TryGetValue((current, b), out int longer))
+            {
+                current = longer;
                 continue;
             }
 
-            Emit(table[current]);
-            table[extended] = next++;
+            Emit(current);
+            table[(current, b)] = next++;
             // The decoder adds each entry one code later, so it widens one code later than the encoder's count.
             if (next >= (1 << codeBits) && codeBits < 12)
                 codeBits++;
@@ -190,10 +193,10 @@ internal static class LzwEncoder
                 Emit(ClearTable);
                 Reset();
             }
-            current = ((char)b).ToString();
+            current = b;
         }
-        if (current.Length > 0)
-            Emit(table[current]);
+        if (current >= 0)
+            Emit(current);
         Emit(EndOfData);
         if (bitCount > 0)
             output.WriteByte((byte)(bitBuffer << (8 - bitCount)));

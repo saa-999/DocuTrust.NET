@@ -206,11 +206,12 @@ internal sealed class OfficePackageInspector
     private async Task<string?> ScanEmbeddedOleAsync(ZipArchiveEntry entry, ScanBudget budget, CancellationToken token)
     {
         string? indicator = null;
+        int state = 0;
         await using (var part = OpenBounded(entry, budget))
         {
             await PooledChunkReader.ReadAsync(
-                part, _pool, OleIndicators.MaxPatternLength - 1, long.MaxValue,
-                (window, _) => (indicator = OleIndicators.FindFirst(window)) != null,
+                part, _pool, overlap: 0, long.MaxValue,
+                (window, _) => (indicator = OleIndicators.FindFirst(window, ref state)) != null,
                 token).ConfigureAwait(false);
         }
 

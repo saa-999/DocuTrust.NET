@@ -210,14 +210,15 @@ internal class DocuTrustOfficeScanner : IDocuTrustContentFile
         token.ThrowIfCancellationRequested();
 
         // Stream the file through one pooled 64 KB window instead of loading and decoding it whole.
-        // The window keeps (longest pattern - 1) bytes of overlap and matches ASCII plus UTF-16LE at any offset.
+        // The keyword automaton keeps its state between windows, so matches across a boundary need no overlap.
         string? indicator = null;
+        int state = 0;
         var read = await PooledChunkReader.ReadAsync(
             stream,
             _bufferPool,
-            LegacyIndicators.MaxPatternLength - 1,
+            overlap: 0,
             FileSize.MaxFileSizeBytes,
-            (window, _) => (indicator = LegacyIndicators.FindFirst(window)) != null,
+            (window, _) => (indicator = LegacyIndicators.FindFirst(window, ref state)) != null,
             token).ConfigureAwait(false);
 
         if (read.LimitExceeded)
