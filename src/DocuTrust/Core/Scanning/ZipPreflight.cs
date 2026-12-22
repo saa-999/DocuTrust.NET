@@ -121,6 +121,51 @@ internal static class ZipPreflight
         }
     }
 
+    /// <summary>
+    /// True when a ZIP reader would find an archive in this file. ZIP readers look for the directory from the end of
+    /// the file, so an archive counts wherever it sits — even inside a PDF stream, where its bytes look like data.
+    /// </summary>
+    public static bool HasDirectory(Stream stream, ArrayPool<byte> pool)
+    {
+        long length = stream.Length;
+        int tailLength = (int)Math.Min(length, EndOfCentralDirectorySize + ushort.MaxValue);
+        long tailStart = length - tailLength;
+        byte[] tail = pool.Rent(Math.Max(1, tailLength));
+        try
+        {
+            stream.Position = tailStart;
+            stream.ReadExactly(tail, 0, tailLength);
+            for (int i = tailLength - EndOfCentralDirectorySize; i >= 0; i--)
+            {
+                var record = tail.AsSpan(i, EndOfCentralDirectorySize);
+                if (BinaryPrimitives.ReadUInt32LittleEndian(record) != EndOfCentralDirectorySignature)
+                    continue;
+
+                // The signature alone can be chance; a directory where the record says it is cannot. Readers accept
+                // the offset as written, or counted back from the record when other data comes before the archive.
+                long size = BinaryPrimitives.ReadUInt32LittleEndian(record[12..]);
+                long offset = BinaryPrimitives.ReadUInt32LittleEndian(record[16..]);
+                if (offset == uint.MaxValue || IsCentralHeader(stream, offset) || IsCentralHeader(stream, tailStart + i - size))
+                    return true;
+            }
+            return false;
+        }
+        finally
+        {
+            pool.Return(tail, clearArray: true);
+        }
+    }
+
+    private static bool IsCentralHeader(Stream stream, long position)
+    {
+        if (position < 0 || position > stream.Length - CentralHeaderSize)
+            return false;
+        Span<byte> signature = stackalloc byte[4];
+        stream.Position = position;
+        stream.ReadExactly(signature);
+        return BinaryPrimitives.ReadUInt32LittleEndian(signature) == CentralHeaderSignature;
+    }
+
     internal const string Malformed = "Package is not a well-formed ZIP archive.";
 
     internal const string TooManyEntries = "Package contains excessive number of parts.";

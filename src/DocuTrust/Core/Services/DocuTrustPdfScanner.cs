@@ -199,6 +199,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
 
         var scanner = new PdfRawScanner();
         bool validHeader = false;
+        bool holdsZip = false;
         ChunkReadResult read;
         using (var stream = file.OpenReadStream())
         {
@@ -214,6 +215,10 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
                     return false;
                 },
                 token).ConfigureAwait(false);
+
+            // The raw scan ignores stream bodies, where a complete archive would still open as a ZIP file.
+            if (validHeader && !read.LimitExceeded && stream.CanSeek)
+                holdsZip = ZipPreflight.HasDirectory(stream, _bufferPool);
         }
         scanner.Complete();
 
@@ -223,9 +228,10 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         if (!validHeader)
             return new DocuTrustFileCheckResult { IsClean = false, Message = "Invalid PDF header signature.", IsScanned = true };
 
-        return scanner.Threat == null
+        var threat = scanner.Threat ?? (holdsZip ? PdfRawScanner.PolyglotMessage : null);
+        return threat == null
             ? null
-            : new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = scanner.SawEncrypt, Message = scanner.Threat, IsScanned = true };
+            : new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = scanner.SawEncrypt, Message = threat, IsScanned = true };
     }
 
     private bool ScanCatalogActions(DictionaryToken catalog, PdfDocument pdf, out string message, CancellationToken token)
