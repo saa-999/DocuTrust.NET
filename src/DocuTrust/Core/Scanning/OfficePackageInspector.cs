@@ -18,12 +18,22 @@ internal sealed class OfficePackageInspector
     private const string ExecutableMessage = "Suspicious embedded executable found in package.";
     private const string OlePackageMessage = "Embedded OLE Package object (file carrier) detected in package.";
     private const string EquationMessage = "Embedded Equation Editor object detected in package.";
+    private const string ActiveXMessage = "ActiveX control detected in package.";
+    private const string RtfMessage = "RTF content embedded in an Office package detected.";
+    private const string ImportedContentMessage = "Imported content (altChunk) that is not a scannable Office file detected.";
 
     // Office finds macro code through content types and relationships, not file names (MS-OFFMACRO2, MS-OI29500).
     private static readonly string[] VbaContentTypeMarkers = ["macroEnabled", "vbaProject", "vbaData"];
     private static readonly string[] XlmContentTypeMarkers = ["macrosheet"];
     private static readonly string[] VbaRelationshipSuffixes = ["/vbaProject", "/vbaProjectSignature", "/wordVbaData"];
     private static readonly string[] XlmRelationshipSuffixes = ["/xlMacrosheet", "/xlIntlMacrosheet"];
+
+    // ActiveX controls load a COM class named by the document; none is safe in an uploaded file.
+    private const string ActiveXContentTypeMarker = "activeX";
+    private static readonly string[] ActiveXRelationshipSuffixes = ["/control", "/activeXControlBinary"];
+
+    // Word converts the target of an altChunk (HTML, MHT, RTF, …) into document content when the file opens.
+    private const string ImportedContentSegment = "aFChunk";
 
     // Executables, scripts, shortcuts, installers, disk images and macro-enabled Office types, anywhere in the package.
     private static readonly HashSet<string> DangerousExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -87,6 +97,19 @@ internal sealed class OfficePackageInspector
         if (zip.Entries.Count > _limits.MaxEntries)
             return Threat("Package contains excessive number of parts.");
 
+        // What each part turned out to be, by part name. The names must be unique before anything is looked up:
+        // readers disagree on which of two equal names wins, so checks could run on one and Office use the other.
+        var parts = new Dictionary<string, PartContent>(zip.Entries.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in zip.Entries)
+        {
+            var partName = PackageModel.ToPartName(entry.FullName);
+            if (partName.EndsWith(".piece", StringComparison.OrdinalIgnoreCase) && partName.Contains("/["))
+                return Threat("Package stores a part in pieces, which is not supported.");
+            if (!partName.EndsWith('/') && !parts.TryAdd(partName, PartContent.Other)) // "word/" is a folder, not a part
+                return Threat("Package contains two parts with the same name.");
+        }
+        var importedParts = new List<string>();
+
         var contentTypesEntry = Find(zip, ContentTypesEntry);
         var rootRelsEntry = Find(zip, RootRelationshipsEntry);
 
@@ -108,7 +131,7 @@ internal sealed class OfficePackageInspector
             rootRelationships = PackageModel.ParseRelationships(part);
         }
 
-        var packageThreat = MacroContentTypeThreat(model) ?? RelationshipThreat(rootRelationships);
+        var packageThreat = ActiveContentTypeThreat(model) ?? RelationshipThreat(rootRelationships);
         if (packageThreat != null)
             return Threat(packageThreat);
 
@@ -119,30 +142,41 @@ internal sealed class OfficePackageInspector
             if (entry.Length > _limits.MaxPartBytes)
                 return Threat("A package part exceeds the safety size limit.");
 
-            var nameThreat = MacroPartNameThreat(entry.FullName);
+            var partName = PackageModel.ToPartName(entry.FullName);
+            var nameThreat = MacroPartNameThreat(partName);
             if (nameThreat != null)
                 return Threat(nameThreat);
 
-            if (DangerousExtensions.Contains(Path.GetExtension(entry.FullName.TrimEnd('.', ' '))))
+            if (DangerousExtensions.Contains(Path.GetExtension(partName.TrimEnd('.', ' '))))
                 return Threat(ExecutableMessage);
 
             if (entry == contentTypesEntry || entry == rootRelsEntry)
                 continue;
 
             string? partThreat;
-            if (entry.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase))
+            if (partName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase))
             {
                 using var part = OpenBounded(entry, budget);
-                partThreat = RelationshipThreat(PackageModel.ParseRelationships(part));
+                var relationships = PackageModel.ParseRelationships(part);
+                partThreat = RelationshipThreat(relationships);
+                foreach (var relationship in relationships)
+                    if (EndsWithSegment(relationship.Type, ImportedContentSegment))
+                        importedParts.Add(PackageModel.ResolveTarget(partName, relationship.Target));
             }
             else
             {
-                partThreat = await InspectPartContentAsync(entry, model, depth, budget, token).ConfigureAwait(false);
+                (partThreat, parts[partName]) = await InspectPartContentAsync(entry, partName, model, depth, budget, token).ConfigureAwait(false);
             }
 
             if (partThreat != null)
                 return Threat(partThreat);
         }
+
+        // A nested Office package was inspected like the outer one. Nothing here understands the other formats Word
+        // imports, and a target that cannot be found was not inspected at all: both are refused.
+        foreach (var imported in importedParts)
+            if (!parts.TryGetValue(imported, out var importedContent) || importedContent != PartContent.ZipArchive)
+                return Threat(ImportedContentMessage);
 
         if (depth > 0)
             return new OfficePackageVerdict(null, OfficeDocumentKind.Unknown);
@@ -152,7 +186,7 @@ internal sealed class OfficePackageInspector
             && r.Type.EndsWith("/officeDocument", StringComparison.OrdinalIgnoreCase));
         var kind = main.Type == null
             ? OfficeDocumentKind.Unknown
-            : PackageModel.KindOf(model.ContentTypeOf(PackageModel.ToPartName(main.Target)));
+            : PackageModel.KindOf(model.ContentTypeOf(PackageModel.ResolveTarget("/_rels/.rels", main.Target)));
 
         return kind == OfficeDocumentKind.Unknown
             ? Threat("Package is not a recognised Word, Excel or PowerPoint document.")
@@ -160,7 +194,7 @@ internal sealed class OfficePackageInspector
     }
 
     /// <summary>Classifies a part by its leading bytes (never by its name) and inspects it accordingly.</summary>
-    private async Task<string?> InspectPartContentAsync(ZipArchiveEntry entry, PackageModel model, int depth, ScanBudget budget, CancellationToken token)
+    private async Task<(string? Threat, PartContent Content)> InspectPartContentAsync(ZipArchiveEntry entry, string partName, PackageModel model, int depth, ScanBudget budget, CancellationToken token)
     {
         var magic = new byte[8];
         int length;
@@ -168,36 +202,33 @@ internal sealed class OfficePackageInspector
             length = await peek.ReadAtLeastAsync(magic, magic.Length, throwOnEndOfStream: false, token).ConfigureAwait(false);
 
         var content = Classify(magic.AsSpan(0, length));
-        if (content == PartContent.Other && LooksLikeXml(entry.FullName, model, magic.AsSpan(0, length)))
+        if (content == PartContent.Other && LooksLikeXml(partName, model, magic.AsSpan(0, length)))
             content = PartContent.Xml;
 
-        switch (content)
+        return (content switch
         {
-            case PartContent.Executable:
-                return ExecutableMessage;
-            case PartContent.OleCompoundFile:
-                return await ScanEmbeddedOleAsync(entry, budget, token).ConfigureAwait(false);
-            case PartContent.ZipArchive:
-                return await InspectNestedPackageAsync(entry, depth, budget, token).ConfigureAwait(false);
-            case PartContent.Xml:
-                await using (var part = OpenBounded(entry, budget))
-                {
-                    var threat = OfficeXmlContentScanner.Scan(part, token);
-                    if (threat != null)
-                        return threat;
-                    await DrainAsync(part, token).ConfigureAwait(false);
-                }
-                return null;
-            default:
-                await DrainAsync(entry, budget, token).ConfigureAwait(false);
-                return null;
-        }
+            PartContent.Executable => ExecutableMessage,
+            PartContent.Rtf => RtfMessage,
+            PartContent.OleCompoundFile => await ScanEmbeddedOleAsync(entry, budget, token).ConfigureAwait(false),
+            PartContent.ZipArchive => await InspectNestedPackageAsync(entry, depth, budget, token).ConfigureAwait(false),
+            _ => await InspectTextOrDataAsync(entry, content == PartContent.Xml, budget, token).ConfigureAwait(false),
+        }, content);
+    }
+
+    private async Task<string?> InspectTextOrDataAsync(ZipArchiveEntry entry, bool isXml, ScanBudget budget, CancellationToken token)
+    {
+        await using var part = OpenBounded(entry, budget);
+        if (isXml && OfficeXmlContentScanner.Scan(part, token) is { } threat)
+            return threat;
+        await DrainAsync(part, token).ConfigureAwait(false);
+        return null;
     }
 
     private enum PartContent
     {
         Other,
         Executable,
+        Rtf,
         OleCompoundFile,
         ZipArchive,
         Xml,
@@ -258,14 +289,14 @@ internal sealed class OfficePackageInspector
     /// A part is parsed as XML when its declared content type or extension says so, or when it starts like XML,
     /// so renaming a part cannot hide markup that Office would still load.
     /// </summary>
-    private static bool LooksLikeXml(string entryName, PackageModel model, ReadOnlySpan<byte> header)
+    private static bool LooksLikeXml(string partName, PackageModel model, ReadOnlySpan<byte> header)
     {
-        var contentType = model.ContentTypeOf(PackageModel.ToPartName(entryName));
+        var contentType = model.ContentTypeOf(partName);
         if (contentType != null && (contentType.EndsWith("+xml", StringComparison.OrdinalIgnoreCase)
                                     || contentType.EndsWith("/xml", StringComparison.OrdinalIgnoreCase)))
             return true;
 
-        var extension = Path.GetExtension(entryName);
+        var extension = Path.GetExtension(partName);
         if (extension.Equals(".xml", StringComparison.OrdinalIgnoreCase) || extension.Equals(".vml", StringComparison.OrdinalIgnoreCase))
             return true;
 
@@ -291,6 +322,8 @@ internal sealed class OfficePackageInspector
             && System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(header) is
                 0xFEEDFACE or 0xFEEDFACF or 0xCEFAEDFE or 0xCFFAEDFE or 0xCAFEBABE)
             return PartContent.Executable;                                       // Mach-O, fat binary / Java class
+        if (header.StartsWith("{\\rt"u8))
+            return PartContent.Rtf;
         if (header.StartsWith(CfbMagic))
             return PartContent.OleCompoundFile;
         if (header.StartsWith(ZipMagic))
@@ -298,7 +331,7 @@ internal sealed class OfficePackageInspector
         return PartContent.Other;
     }
 
-    private static string? MacroContentTypeThreat(PackageModel model)
+    private static string? ActiveContentTypeThreat(PackageModel model)
     {
         foreach (var contentType in model.AllContentTypes)
         {
@@ -306,6 +339,8 @@ internal sealed class OfficePackageInspector
                 return XlmMessage;
             if (VbaContentTypeMarkers.Any(m => contentType.Contains(m, StringComparison.OrdinalIgnoreCase)))
                 return VbaMessage;
+            if (contentType.Contains(ActiveXContentTypeMarker, StringComparison.OrdinalIgnoreCase))
+                return ActiveXMessage;
         }
         return null;
     }
@@ -325,6 +360,8 @@ internal sealed class OfficePackageInspector
             return XlmMessage;
         if (VbaRelationshipSuffixes.Any(x => type.EndsWith(x, StringComparison.OrdinalIgnoreCase)))
             return VbaMessage;
+        if (ActiveXRelationshipSuffixes.Any(x => type.EndsWith(x, StringComparison.OrdinalIgnoreCase)))
+            return ActiveXMessage;
 
         var target = LinkRules.Classify(relationship.Target);
         bool templateOrFrame = EndsWithSegment(type, "attachedTemplate")
@@ -339,6 +376,8 @@ internal sealed class OfficePackageInspector
             // Remote templates, frames and sub-documents are fetched when the file opens (CVE-2021-40444 class).
             if (templateOrFrame)
                 return "Remote template, frame or sub-document relationship detected.";
+            if (EndsWithSegment(type, ImportedContentSegment))
+                return ImportedContentMessage;
             if (EndsWithSegment(type, "oleObject"))
                 return "External OLE object relationship detected.";
 
@@ -358,9 +397,8 @@ internal sealed class OfficePackageInspector
         => relationshipType.EndsWith("/" + segment, StringComparison.OrdinalIgnoreCase)
             || relationshipType.Equals(segment, StringComparison.OrdinalIgnoreCase);
 
-    private static string? MacroPartNameThreat(string entryName)
+    private static string? MacroPartNameThreat(string name)
     {
-        var name = PackageModel.ToPartName(entryName);
         if (name.EndsWith("/vbaProject.bin", StringComparison.OrdinalIgnoreCase)
             || name.EndsWith("/vbaProjectSignature.bin", StringComparison.OrdinalIgnoreCase)
             || name.EndsWith("/vbaData.xml", StringComparison.OrdinalIgnoreCase))

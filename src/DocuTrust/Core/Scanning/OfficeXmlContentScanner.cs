@@ -5,7 +5,8 @@ namespace DocuTrust.Core.Scanning;
 
 /// <summary>
 /// Streams one OOXML XML part (any part: body, headers, footnotes, comments, glossary, sheets, slides…) and
-/// looks for active content: Word field codes (DDE, remote files), Excel DDE links and DDE formulas.
+/// looks for active content: Word field codes (DDE, remote files), Excel DDE links and formulas, connections that
+/// refresh by themselves, PowerPoint program actions and ribbons that call macros.
 /// Malformed XML or a DTD throws <see cref="XmlException"/>, which callers treat as a failed (not clean) scan.
 /// </summary>
 internal static class OfficeXmlContentScanner
@@ -15,6 +16,8 @@ internal static class OfficeXmlContentScanner
 
     private const string ExcelDdeMessage = "Excel DDE link or DDE formula detected.";
     private const string ExcelOleLinkMessage = "Excel external OLE link detected.";
+    private const string AutoRefreshMessage = "Data connection that fetches external data by itself detected.";
+    private const string RibbonMessage = "Custom ribbon that calls macros detected.";
 
     private static readonly HashSet<string> SpreadsheetNamespaces = new(StringComparer.Ordinal)
     {
@@ -30,6 +33,7 @@ internal static class OfficeXmlContentScanner
         StringBuilder? capture = null;                    // text of the element being captured
         var captureKind = Capture.None;
         long nodes = 0;
+        bool ribbon = false;
 
         while (reader.Read())
         {
@@ -41,6 +45,10 @@ internal static class OfficeXmlContentScanner
                 case XmlNodeType.Element:
                 {
                     var name = reader.LocalName;
+                    ribbon |= reader.Depth == 0 && name == "customUI";
+                    if (ribbon && CallsMacro(reader))
+                        return RibbonMessage;
+
                     switch (name)
                     {
                         case "fldSimple":
@@ -92,6 +100,21 @@ internal static class OfficeXmlContentScanner
                                 && (action.StartsWith("ppaction://program", StringComparison.OrdinalIgnoreCase)
                                     || action.StartsWith("ppaction://macro", StringComparison.OrdinalIgnoreCase)))
                                 return "PowerPoint run-program/macro action (ppaction) detected.";
+                            break;
+
+                        case "connection" when SpreadsheetNamespaces.Contains(reader.NamespaceURI):
+                            if (IsOn(reader, "refreshOnLoad") || IsOn(reader, "interval"))
+                                return AutoRefreshMessage;
+                            break;
+
+                        case "queryTable" when SpreadsheetNamespaces.Contains(reader.NamespaceURI):
+                            if (IsOn(reader, "refreshOnLoad"))
+                                return AutoRefreshMessage;
+                            break;
+
+                        case "webPr":
+                            if (GetAttribute(reader, "url") is { } url && LinkRules.Classify(url) != LinkThreat.None)
+                                return "Web data connection with a network path or suspicious scheme detected.";
                             break;
 
                         case "f":
@@ -161,6 +184,32 @@ internal static class OfficeXmlContentScanner
                 return true;
         }
         return false;
+    }
+
+    /// <summary>True when an xsd:boolean or a number is present and not zero; unknown spellings count as on.</summary>
+    private static bool IsOn(XmlReader reader, string localName)
+        => GetAttribute(reader, localName)?.Trim() is { } value && value is not ("" or "0" or "false");
+
+    /// <summary>
+    /// Ribbon callbacks (<c>onLoad</c>, <c>onAction</c>, <c>getVisible</c>, <c>loadImage</c>) name a macro to run, which
+    /// may live in another file: <c>onLoad="\\host\x.dotm!Run"</c>. A document without macros has no use for them.
+    /// </summary>
+    private static bool CallsMacro(XmlReader reader)
+    {
+        if (!reader.HasAttributes)
+            return false;
+
+        bool found = false;
+        while (!found && reader.MoveToNextAttribute())
+        {
+            var name = reader.LocalName;
+            found = reader.Prefix.Length == 0
+                && (name == "loadImage"
+                    || (name.Length > 3 && name.StartsWith("get", StringComparison.Ordinal) && char.IsUpper(name[3]))
+                    || (name.Length > 2 && name.StartsWith("on", StringComparison.Ordinal) && char.IsUpper(name[2])));
+        }
+        reader.MoveToElement();
+        return found;
     }
 
     private static string? GetAttribute(XmlReader reader, string localName)
