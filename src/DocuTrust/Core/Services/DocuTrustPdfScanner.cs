@@ -112,7 +112,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
             DocuTrustFileCheckResult result;
             try
             {
-                var threat = InspectStructure(pdf, token);
+                var threat = InspectStructure(pdf, limiter, token);
                 if (limiter.Violation is { } afterWalk)
                     return LimitExceeded(afterWalk);
                 if (threat != null)
@@ -135,7 +135,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         }
     }
 
-    private string? InspectStructure(PdfDocument pdf, CancellationToken token)
+    private string? InspectStructure(PdfDocument pdf, PdfDecodeLimiter limiter, CancellationToken token)
     {
         var catalog = pdf.Structure.Catalog.CatalogDictionary;
         var resolver = new PdfObjectResolver(pdf);
@@ -154,7 +154,9 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
 
         // Every object reachable from the catalog (pages, annotations, outlines, name trees, fields, objects in
         // compressed object streams) — without parsing page content streams.
-        return PdfStructureWalker.FindThreat(catalog, resolver, token, _limits.MaxObjects);
+        return PdfStructureWalker.FindThreat(catalog, resolver, token, _limits.MaxObjects)
+            // Then the names of every compressed object, including those the walk leaves out or cannot reach.
+            ?? PdfObjectStreamScanner.FindThreat(pdf, limiter, token);
     }
 
     /// <summary>Extracts words with limits on page count, glyphs per page and total characters (all fail closed).</summary>
