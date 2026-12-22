@@ -326,14 +326,14 @@ internal sealed class OfficePackageInspector
         if (VbaRelationshipSuffixes.Any(x => type.EndsWith(x, StringComparison.OrdinalIgnoreCase)))
             return VbaMessage;
 
+        var target = LinkRules.Classify(relationship.Target);
         bool templateOrFrame = EndsWithSegment(type, "attachedTemplate")
             || EndsWithSegment(type, "frame")
             || EndsWithSegment(type, "subDocument");
 
         if (relationship.IsExternal)
         {
-            var target = relationship.Target;
-            if (IsUncTarget(target))
+            if (target == LinkThreat.NetworkPath)
                 return "External relationship to a UNC path (NTLM credential-leak risk) detected.";
 
             // Remote templates, frames and sub-documents are fetched when the file opens (CVE-2021-40444 class).
@@ -342,47 +342,21 @@ internal sealed class OfficePackageInspector
             if (EndsWithSegment(type, "oleObject"))
                 return "External OLE object relationship detected.";
 
-            var scheme = SchemeOf(target);
-            if (scheme != null && !SafeExternalSchemes.Contains(scheme))
+            if (target == LinkThreat.Scheme)
                 return "External relationship uses a suspicious URI scheme or protocol handler.";
         }
-        else if (templateOrFrame && SchemeOf(relationship.Target) is { } internalScheme && !SafeExternalSchemes.Contains(internalScheme))
+        else if (templateOrFrame && target != LinkThreat.None)
         {
-            // A template/frame relationship not marked external but still carrying an absolute off-package scheme.
+            // A template/frame relationship not marked external but still carrying an off-package target.
             return "Template, frame or sub-document relationship with a suspicious target detected.";
         }
 
         return null;
     }
 
-    private static readonly HashSet<string> SafeExternalSchemes = new(StringComparer.Ordinal) { "http", "https", "mailto" };
-
     private static bool EndsWithSegment(string relationshipType, string segment)
         => relationshipType.EndsWith("/" + segment, StringComparison.OrdinalIgnoreCase)
             || relationshipType.Equals(segment, StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsUncTarget(string target)
-    {
-        if (target.StartsWith(@"\", StringComparison.Ordinal))
-            return true;
-        // //host/share is a UNC path; ///path and //// are not (empty authority).
-        return target.StartsWith("//", StringComparison.Ordinal) && target.Length > 2 && target[2] != '/';
-    }
-
-    private static string? SchemeOf(string target)
-    {
-        int colon = target.IndexOf(':');
-        if (colon <= 0)
-            return null;
-        for (int i = 0; i < colon; i++)
-        {
-            char c = target[i];
-            bool ok = i == 0 ? char.IsAsciiLetter(c) : char.IsAsciiLetterOrDigit(c) || c is '+' or '-' or '.';
-            if (!ok)
-                return null;
-        }
-        return target[..colon].ToLowerInvariant();
-    }
 
     private static string? MacroPartNameThreat(string entryName)
     {
