@@ -17,7 +17,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: Read version from tag
         id: version
@@ -29,7 +31,7 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # The .NET 8 SDK cannot read DocuTrust.slnx; the test project references the library.
+      # Runs on both target frameworks; the test project references the library.
       - name: Test
         run: dotnet test tests/DocuTrust.UnitTests/DocuTrust.UnitTests.csproj --configuration Release
 
