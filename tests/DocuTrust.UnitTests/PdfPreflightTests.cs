@@ -90,6 +90,16 @@ public class PdfPreflightTests
         Assert.Contains("malformed", preflight.Problem);
     }
 
+    [Theory]
+    [InlineData("4 0 obj %\n[5 -1 R] endobj")] // PdfPig throws ArgumentOutOfRangeException
+    [InlineData("4 0 obj %\n<< (a) 1 >> endobj")]
+    public void ObjectThatPdfPigCannotRead_IsLeftToPdfPig(string file)
+    {
+        var preflight = Check(file);
+
+        Assert.Null(preflight.Problem);
+    }
+
     [Fact]
     public void HiddenReference_CanBeReadBack()
     {

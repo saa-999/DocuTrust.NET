@@ -309,9 +309,9 @@ internal sealed class PdfPreflight
             }
             return false;
         }
-        catch (PdfDocumentFormatException)
+        catch (Exception ex) when (ex is not OperationCanceledException && file.ReadFailure == null && file.Violation == null)
         {
-            return false; // PdfPig cannot read the object either
+            return false; // PdfPig fails on this object in the same way, long before it could follow a reference
         }
         finally
         {
