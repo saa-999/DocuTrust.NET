@@ -19,7 +19,7 @@ public class ConcurrencyTests
 
         var cleanDocx = OoxmlBuilder.Word().Build();
         var macroDocx = OoxmlBuilder.Word(macroEnabled: true).Build();
-        var cleanDoc = TestFiles.Cfb(64 * 1024);
+        var cleanDoc = CfbBuilder.Word(new byte[64 * 1024]).Build();
         var macroDoc = TestFiles.Cfb(64 * 1024, (40_000, TestFiles.Utf16("AutoOpen")));
         var cleanPdf = PdfTextExtractionTests.PdfWithText("concurrent");
         var jsPdf = PdfFixtures.WithCatalog("/OpenAction 4 0 R", "<< /S /JavaScript /JS (app.alert\\(1\\)) >>");

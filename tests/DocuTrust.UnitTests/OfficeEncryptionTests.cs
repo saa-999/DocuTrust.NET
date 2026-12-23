@@ -34,6 +34,7 @@ public class OfficeEncryptionTests
         BinaryPrimitives.WriteUInt16LittleEndian(book.AsSpan(2), 16);
         BinaryPrimitives.WriteUInt16LittleEndian(book.AsSpan(20), (ushort)(encrypted ? 0x002F : 0x0042)); // FILEPASS vs CODEPAGE
         BinaryPrimitives.WriteUInt16LittleEndian(book.AsSpan(22), 4);
+        BinaryPrimitives.WriteUInt32LittleEndian(book.AsSpan(28), 0x000A); // EOF
         return book;
     }
 

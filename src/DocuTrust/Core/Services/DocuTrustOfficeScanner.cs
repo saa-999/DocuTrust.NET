@@ -21,16 +21,20 @@ internal class DocuTrustOfficeScanner : IDocuTrustContentFile
     private const string EncryptedPackageStreamName = "EncryptedPackage";
     private const string EncryptionInfoStreamName = "EncryptionInfo";
 
-    private static readonly KeywordSet LegacyIndicators = new(
+    private static readonly string[] MacroNames =
     [
         "VBAProject", "_VBA_PROJECT_CUR", "PROJECTwm",
         "AutoOpen", "AutoExec", "Document_Open", "Workbook_Open",
-        "Execute", "Shell", "CreateObject", "WScript.Shell", "powershell.exe",
+        "CreateObject", "WScript.Shell", "powershell.exe",
         OleNativeStreamName,
         EncryptedPackageStreamName, EncryptionInfoStreamName
-    ]);
+    ];
 
-    private static ReadOnlySpan<byte> CfbMagic => [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    private static readonly KeywordSet LegacyIndicators = new(MacroNames);
+
+    // "Shell" and "Execute" are ordinary words ("Shell Company"). They count only when the structure, which says for
+    // certain whether there are macros, cannot be read.
+    private static readonly KeywordSet UnreadableFileIndicators = new([.. MacroNames, "Shell", "Execute"]);
 
     private readonly ArrayPool<byte> _bufferPool;
     private readonly OfficeScanLimits _limits;
@@ -107,18 +111,8 @@ internal class DocuTrustOfficeScanner : IDocuTrustContentFile
         // Every pass opens a fresh stream from the IFormFile: no Position resets, works for non-seekable streams.
         byte[] header = await ReadHeaderAsync(file, 8, token);
 
-        if (header.AsSpan().SequenceEqual(CfbMagic))
-        {
-            // Encryption flags of .doc/.xls/.ppt and encrypted OOXML need random access to the CFB structure.
-            using (var cfb = file.OpenReadStream())
-            {
-                if (CompoundFileInspector.Inspect(cfb) == CompoundFileVerdict.Encrypted)
-                    return (EncryptedResult(), OfficeContainer.Compound, OfficeDocumentKind.Unknown);
-            }
-
-            using var stream = file.OpenReadStream();
-            return (await ScanLegacyOfficeAsync(stream, token), OfficeContainer.Compound, OfficeDocumentKind.Unknown);
-        }
+        if (FileMagic.IsCompoundFile(header))
+            return (await ScanLegacyOfficeAsync(file, token), OfficeContainer.Compound, OfficeDocumentKind.Unknown);
 
         if (header.Length >= 4 && header[0] == 0x50 && header[1] == 0x4B && (header[2] == 0x03 || header[2] == 0x01))
         {
@@ -205,11 +199,39 @@ internal class DocuTrustOfficeScanner : IDocuTrustContentFile
             FileFormatVersions.Microsoft365),
     };
 
-    private async Task<DocuTrustFileCheckResult> ScanLegacyOfficeAsync(Stream stream, CancellationToken token)
+    /// <summary>
+    /// The structure decides first: it says whether there are macros, links or embedded files, and what is inside them.
+    /// A text search over all the bytes follows, for what the structure does not reach. Unread structure is never clean.
+    /// </summary>
+    private async Task<DocuTrustFileCheckResult> ScanLegacyOfficeAsync(IFormFile file, CancellationToken token)
     {
-        token.ThrowIfCancellationRequested();
+        var verdict = CompoundFileVerdict.Unreadable;
+        bool seekable;
+        using (var stream = file.OpenReadStream())
+        {
+            seekable = stream.CanSeek;
+            if (seekable && stream.Length <= FileSize.MaxFileSizeBytes)
+                verdict = await new OfficePackageInspector(_bufferPool, _limits).InspectLegacyAsync(stream, token);
+        }
+        if (verdict.Status == CompoundFileStatus.Encrypted)
+            return EncryptedResult();
+        if (verdict.Threat != null)
+            return Fail(verdict.Threat);
 
-        // Stream the file through one pooled 64 KB window instead of loading and decoding it whole.
+        bool readable = verdict.Status == CompoundFileStatus.Inspected;
+        if (await SearchLegacyTextAsync(file, readable ? LegacyIndicators : UnreadableFileIndicators, token) is { } refusal)
+            return refusal;
+        if (readable)
+            return new DocuTrustFileCheckResult { IsClean = true, Message = "Legacy Office document is clean.", IsScanned = true };
+        return seekable
+            ? Fail("Legacy Office document is damaged: its structure cannot be read.")
+            : new DocuTrustFileCheckResult { IsClean = false, Message = "Legacy Office scanning requires a seekable stream.", IsScanned = false };
+    }
+
+    /// <summary>Searches the whole file through one pooled 64 KB window. Returns null when nothing was found.</summary>
+    private async Task<DocuTrustFileCheckResult?> SearchLegacyTextAsync(IFormFile file, KeywordSet indicators, CancellationToken token)
+    {
+        using var stream = file.OpenReadStream();
         // The keyword automaton keeps its state between windows, so matches across a boundary need no overlap.
         string? indicator = null;
         int state = 0;
@@ -218,22 +240,18 @@ internal class DocuTrustOfficeScanner : IDocuTrustContentFile
             _bufferPool,
             overlap: 0,
             FileSize.MaxFileSizeBytes,
-            (window, _) => (indicator = LegacyIndicators.FindFirst(window, ref state)) != null,
+            (window, _) => (indicator = indicators.FindFirst(window, ref state)) != null,
             token).ConfigureAwait(false);
 
         if (read.LimitExceeded)
             return Fail("File exceeds security scan size limit.");
-
-        if (indicator is EncryptedPackageStreamName or EncryptionInfoStreamName)
-            return EncryptedResult();
-
-        if (indicator == OleNativeStreamName)
-            return Fail("Legacy file contains embedded OLE objects.");
-
-        if (indicator != null)
-            return Fail($"Legacy malicious indicator detected: '{indicator}'.");
-
-        return new DocuTrustFileCheckResult { IsClean = true, Message = "Legacy heuristics passed.", IsScanned = true };
+        return indicator switch
+        {
+            null => null,
+            EncryptedPackageStreamName or EncryptionInfoStreamName => EncryptedResult(),
+            OleNativeStreamName => Fail("Legacy file contains embedded OLE objects."),
+            _ => Fail($"Legacy malicious indicator detected: '{indicator}'."),
+        };
     }
 
     /// <summary>

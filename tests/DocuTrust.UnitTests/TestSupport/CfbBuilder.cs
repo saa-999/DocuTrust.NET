@@ -6,22 +6,36 @@ namespace DocuTrust.Tests.TestSupport;
 /// <summary>
 /// Writes small, well-formed (acyclic) Compound File Binary v3 files with 512-byte sectors.
 /// Streams below 4096 bytes go to the mini stream, larger ones to regular sectors, as the format requires.
+/// Storages are written next to the streams, not around them: the scanner reads every entry wherever it is.
 /// </summary>
 internal sealed class CfbBuilder
 {
     private const int SectorSize = 512;
     private const int MiniSectorSize = 64;
     private const int MiniCutoff = 4096;
+    private const int HeaderFatSlots = 109;
+    private const int FatSlotsPerListSector = SectorSize / 4 - 1; // the last number links to the next list sector
     private const uint EndOfChain = 0xFFFFFFFE;
     private const uint FreeSector = 0xFFFFFFFF;
     private const uint FatSectorMarker = 0xFFFFFFFD;
+    private const uint ListSectorMarker = 0xFFFFFFFC;
     private const uint NoStream = 0xFFFFFFFF;
 
-    private readonly List<(string Name, byte[] Data)> _streams = new();
+    private readonly List<(string Name, byte[] Data, Guid? StorageClass)> _streams = new();
+
+    /// <summary>A minimal .doc file with this content in its main stream, which starts with a valid header.</summary>
+    public static CfbBuilder Word(byte[]? text = null)
+        => new CfbBuilder().Stream("WordDocument", [0xEC, 0xA5, 0xC1, 0x00, .. new byte[28], .. text ?? []]);
 
     public CfbBuilder Stream(string name, byte[] data)
     {
-        _streams.Add((name, data));
+        _streams.Add((name, data, null));
+        return this;
+    }
+
+    public CfbBuilder Storage(string name, Guid classId = default)
+    {
+        _streams.Add((name, [], classId));
         return this;
     }
 
@@ -50,11 +64,16 @@ internal sealed class CfbBuilder
         var largeSectorCounts = _streams.Select(s => s.Data.Length >= MiniCutoff ? (s.Data.Length + SectorSize - 1) / SectorSize : 0).ToArray();
         int dataSectors = dirSectors + miniFatSectors + miniStreamSectors + largeSectorCounts.Sum();
 
-        int fatSectors = 1;
-        while (fatSectors * (SectorSize / 4) < fatSectors + dataSectors)
+        // Above about 7 MB the header has no room to list every table sector; the rest go to list sectors.
+        int fatSectors = 0, listSectors;
+        do
+        {
             fatSectors++;
+            listSectors = (Math.Max(0, fatSectors - HeaderFatSlots) + FatSlotsPerListSector - 1) / FatSlotsPerListSector;
+        }
+        while (fatSectors * (SectorSize / 4) < fatSectors + listSectors + dataSectors);
 
-        int totalSectors = fatSectors + dataSectors;
+        int totalSectors = fatSectors + listSectors + dataSectors;
         var fat = Enumerable.Repeat(FreeSector, fatSectors * (SectorSize / 4)).ToArray();
         int next = 0;
 
@@ -70,6 +89,8 @@ internal sealed class CfbBuilder
 
         for (int k = 0; k < fatSectors; k++, next++)
             fat[next] = FatSectorMarker;
+        for (int k = 0; k < listSectors; k++, next++)
+            fat[next] = ListSectorMarker;
 
         uint dirStart = Chain(dirSectors);
         uint miniFatStart = Chain(miniFatSectors);
@@ -77,13 +98,24 @@ internal sealed class CfbBuilder
         var largeStarts = largeSectorCounts.Select(Chain).ToArray();
 
         var file = new byte[(totalSectors + 1) * SectorSize];
-        WriteHeader(file, fatSectors, dirStart, miniFatStart, miniFatSectors);
+        WriteHeader(file, fatSectors, listSectors, dirStart, miniFatStart, miniFatSectors);
 
         Span<byte> Sector(uint index) => file.AsSpan((int)(index + 1) * SectorSize, SectorSize);
 
         for (int k = 0; k < fatSectors; k++)
             for (int e = 0; e < SectorSize / 4; e++)
                 BinaryPrimitives.WriteUInt32LittleEndian(Sector((uint)k)[(e * 4)..], fat[k * (SectorSize / 4) + e]);
+
+        for (int k = 0; k < listSectors; k++)
+        {
+            var list = Sector((uint)(fatSectors + k));
+            for (int e = 0; e < FatSlotsPerListSector; e++)
+            {
+                int index = HeaderFatSlots + k * FatSlotsPerListSector + e;
+                BinaryPrimitives.WriteUInt32LittleEndian(list[(e * 4)..], index < fatSectors ? (uint)index : FreeSector);
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(list[(FatSlotsPerListSector * 4)..], k == listSectors - 1 ? EndOfChain : (uint)(fatSectors + k + 1));
+        }
 
         // Directory: root entry, then one stream entry per stream linked through right siblings.
         var directory = new byte[dirSectors * SectorSize];
@@ -93,7 +125,9 @@ internal sealed class CfbBuilder
         {
             var data = _streams[i].Data;
             uint start = data.Length == 0 ? EndOfChain : data.Length >= MiniCutoff ? largeStarts[i] : starts[i];
-            WriteEntry(directory, i + 1, _streams[i].Name, 2, i + 1 < _streams.Count ? (uint)(i + 2) : NoStream, NoStream, start, (ulong)data.Length);
+            var storageClass = _streams[i].StorageClass;
+            WriteEntry(directory, i + 1, _streams[i].Name, (byte)(storageClass == null ? 2 : 1), i + 1 < _streams.Count ? (uint)(i + 2) : NoStream, NoStream, start, (ulong)data.Length);
+            storageClass.GetValueOrDefault().TryWriteBytes(directory.AsSpan((i + 1) * 128 + 80, 16));
         }
         for (int k = 0; k < dirSectors; k++)
             directory.AsSpan(k * SectorSize, SectorSize).CopyTo(Sector(dirStart + (uint)k));
@@ -118,7 +152,7 @@ internal sealed class CfbBuilder
         return file;
     }
 
-    private static void WriteHeader(byte[] file, int fatSectors, uint dirStart, uint miniFatStart, int miniFatSectors)
+    private static void WriteHeader(byte[] file, int fatSectors, int listSectors, uint dirStart, uint miniFatStart, int miniFatSectors)
     {
         new byte[] { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 }.CopyTo(file, 0);
         var h = file.AsSpan();
@@ -132,8 +166,9 @@ internal sealed class CfbBuilder
         BinaryPrimitives.WriteUInt32LittleEndian(h[56..], MiniCutoff);
         BinaryPrimitives.WriteUInt32LittleEndian(h[60..], miniFatSectors == 0 ? EndOfChain : miniFatStart);
         BinaryPrimitives.WriteUInt32LittleEndian(h[64..], (uint)miniFatSectors);
-        BinaryPrimitives.WriteUInt32LittleEndian(h[68..], EndOfChain);
-        for (int i = 0; i < 109; i++)
+        BinaryPrimitives.WriteUInt32LittleEndian(h[68..], listSectors == 0 ? EndOfChain : (uint)fatSectors);
+        BinaryPrimitives.WriteUInt32LittleEndian(h[72..], (uint)listSectors);
+        for (int i = 0; i < HeaderFatSlots; i++)
             BinaryPrimitives.WriteUInt32LittleEndian(h[(76 + i * 4)..], i < fatSectors ? (uint)i : FreeSector);
     }
 
