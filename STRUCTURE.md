@@ -23,7 +23,8 @@ docs/                     Guides and API reference
 | --- | --- |
 | Links, in every format | `LinkRules` |
 | Keyword search | `KeywordSet`, `PooledChunkReader` |
-| PDF | `PdfRawScanner` (bytes), `PdfStructureWalker` and `PdfObjectStreamScanner` (objects), `PdfThreatRules`, `PdfObjectResolver`, `PdfDecodeLimiter` |
+| PDF | `PdfRawScanner` (bytes), `PdfStructureWalker` and `PdfObjectStreamScanner` (objects), `PdfThreatRules`, `PdfObjectResolver` |
+| Protection of the PDF parser | `PdfPreflight` with `PdfNameMatcher` and `PdfSyntax` (before parsing), `PdfParserStream` and `PdfDecodeLimiter` (while parsing), `PdfTreeCheck` (after parsing) |
 | `.docx`, `.xlsx`, `.pptx` | `ZipPreflight`, `OfficePackageInspector`, `PackageModel`, `OfficeXmlContentScanner`, `FieldInstruction`, `SafeXml` |
 | `.doc`, `.xls`, `.ppt` and OLE objects | `CompoundFile` (reader), `CompoundFileInspector`, `LegacyWordRules`, `LegacyExcelRules`, `LegacyPowerPointRules` |
 | Limits | `ScanLimits`, `BoundedReadStream` |

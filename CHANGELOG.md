@@ -29,6 +29,7 @@ In PDF files:
 - The word `stream` in a comment or string no longer hides the objects after it (DT-050).
 - Base addresses, article threads, external stream data and file references on a network share are checked (DT-051).
 - The names in every compressed object are checked, also in objects that nothing refers to (DT-052).
+- A small file can no longer crash the process with a page tree, name tree or reference that leads back to itself (DT-062), or keep a scan busy for minutes (DT-063). The time limit now stops the PDF parser too.
 
 In Word, Excel and PowerPoint files:
 
@@ -48,10 +49,11 @@ Everywhere:
 - `.doc` and `.xls` files were refused when their text contained the word "Shell" or "Execute" (DT-058).
 - The expected extension `.jpeg` refused every file (DT-060).
 - `tel:` links were refused.
+- Some damaged PDF files made the scan throw an exception. They are refused as damaged now (DT-064).
 
 ### Faster
 
-- Scan of a PDF with a 32 MB image: 39 times faster. Scan of a `.doc` with 19 MB of text: 3.8 times faster.
+- Scan of a PDF with a 32 MB image: 25 times faster. Scan of a PDF manual with 6,842 pages: 30 % less time. Scan of a `.doc` with 19 MB of text: 3.8 times faster.
 - Check of a ZIP directory with 60,000 entries in an unbuffered file: 325 ms before, 2.6 ms now.
 - Scan of a workbook with 60,000 formulas: 80 % less memory allocated.
 

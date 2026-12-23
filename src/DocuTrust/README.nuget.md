@@ -19,9 +19,9 @@ Both fail closed: a file that is damaged, encrypted, too large or cannot be read
 
 - **Content scanning is public.** `IDocuTrustContentScanner` gives your code the PDF and Office scanners that used to be internal.
 - **Limits are yours to set.** `AddDocuTrust(options => ...)` changes the file size, the decompressed size and the time a scan may take.
-- **14 security fixes.** Among them: scripts hidden behind indirect PDF values, macros hidden by duplicate ZIP entries, Excel 4.0 macros in `.xls` files, and file names that show another extension than they have.
+- **17 security fixes.** Among them: small PDF files that crashed the whole process, scripts hidden behind indirect PDF values, macros hidden by duplicate ZIP entries, Excel 4.0 macros in `.xls` files, and file names that show another extension than they have.
 - **Fewer false alarms.** Ordinary `.ppt` files are no longer reported as password-protected, and a `.doc` or `.xls` file is no longer refused for containing the word "Shell".
-- **Faster on large files.** A PDF with a 32 MB image scans about 39 times faster.
+- **Faster on large files.** A PDF with a 32 MB image scans about 25 times faster.
 - **.NET 10** is supported next to .NET 8.
 
 Some files that used to pass are refused now. Read the [changelog](https://github.com/saa-999/DocuTrust.NET/blob/main/CHANGELOG.md) before you upgrade.
@@ -178,7 +178,7 @@ Both can be shared between threads.
 - **Some harmless files are refused.** A form with calculation scripts, a workbook with your own macros and a PDF with an attachment all look like the real threat. That includes electronic invoices that carry their XML inside the PDF.
 - **Only PDF and Office files are scanned.** Images, HTML, RTF, CSV and archives are not clean, because nobody looked inside.
 - **Not covered inside Office files:** WordBasic macros from Word 95 and older, task-pane add-ins, hyperlinks in legacy files, and field codes that a fast-saved `.doc` file stores in several pieces.
-- **The parsers run in your process.** The time limit cannot interrupt a single long call into a parser. If you scan files from strangers all day, do it in a separate worker with a memory limit.
+- **The parsers run in your process.** The time limit stops the PDF parser wherever it reads the file, but it cannot interrupt a single long call into the Office parser. A bug in a parser can still end your process. If you scan files from strangers all day, do it in a separate worker with a memory limit.
 
 ## Performance
 
@@ -186,11 +186,13 @@ Scan time compared with 1.2.0 on the same machine, .NET 8, both versions taking 
 
 | File | Time |
 | --- | --- |
-| PDF with a 32 MB image | 39 times faster |
+| PDF with a 32 MB image | 25 times faster |
 | `.doc` with 19 MB of text | 3.8 times faster |
 | `.docx` with 4,000 parts | 14 % less |
 | Ordinary `.docx`, `.xlsx`, `.pptx` | about the same |
-| PDF with 20 links | 10 % more, because more is checked |
+| PDF manual with 6,842 pages (45 MB) | 30 % less |
+| Small PDF with 20 links | about the same |
+| PDF of 150 KB exported from Word or Excel | 35 to 40 % more (4 to 8 ms), because the objects inside its compressed streams are checked too |
 
 Large files are read in blocks of 64 KB from a shared pool, so the raw scan of a large PDF does not load it into memory. The keyword search uses one automaton, so its cost does not grow with the number of keywords.
 

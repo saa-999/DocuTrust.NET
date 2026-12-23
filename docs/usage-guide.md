@@ -80,6 +80,8 @@ Do not build program logic on the text. It can change between versions; `IsClean
 
 **PDF.** The first pass reads the raw bytes in blocks of 64 KB and looks for dangerous names outside stream data. It also finds objects that nothing refers to and older versions of the document. The second pass parses the file once with PdfPig and follows every object from the document root. Values that are stored in another object are resolved before they are judged. The names in every compressed object are checked too.
 
+PdfPig runs behind a guard, because a stack overflow in a parser ends the whole process and no `catch` can stop it. The first pass finds the places where PdfPig would follow a loop: page trees, name trees and objects that are only a reference. PdfPig gets to see the file with those places disabled, and the scan checks them itself, step by step and with a limit. All reading goes through a stream that stops the parser when the time is up.
+
 **`.docx`, `.xlsx`, `.pptx`.** These are ZIP files. Each part is unpacked once, within a budget that counts the bytes that really come out. The scan checks its content type, its relationships, field codes, formulas and what its first bytes say it is. Two parts with one name are refused, because Office and a scanner might read different ones. At the end the Open XML SDK has to agree that the file is a document of its declared type.
 
 **`.doc`, `.xls`, `.ppt`.** These are small file systems. The scan lists every storage and stream, reads the records where each program keeps macros, links and embedded objects, and then searches all bytes for what the structure does not reach. A file whose structure cannot be read is refused.

@@ -42,16 +42,18 @@ Empirical probes run before the fixes (scratch program, not committed):
 | Severity | Total | Fixed | Not an issue | Open – Recommendation |
 | --- | --- | --- | --- | --- |
 | Critical | 0 | 0 | 0 | 0 |
-| High | 20 | 20 | 0 | 0 |
+| High | 22 | 22 | 0 | 0 |
 | Medium | 22 | 22 | 0 | 0 |
-| Low | 14 | 14 | 0 | 0 |
+| Low | 15 | 15 | 0 | 0 |
 | Info | 5 | 2 | 3 | 0 |
-| **Total** | **61** | **58** | **3** | **0** |
+| **Total** | **64** | **61** | **3** | **0** |
 
 DT-044 to DT-047 were added in December 2026 on `fix/security-hardening-2026-12`, against `c71aca7`. DT-043 was
-merged and reverted in November 2026 and is restored for 1.3.0. DT-048 to DT-061 come from a second review in December
+merged and reverted in November 2026 and is restored for 1.3.0. DT-048 to DT-064 come from a second review in December
 2026, on `security/hardening-and-performance`, against `62c6b5f` (1.2.0). Their new tests were run against the old code to
-see them fail, and the Office scanner was checked with 17 files written by Word, Excel and PowerPoint.
+see them fail, and the Office scanner was checked with 17 files written by Word, Excel and PowerPoint. DT-062 to DT-064 were found by
+fuzzing. After the fix, more than 700,000 damaged PDF files and 100,000 damaged Office files were scanned without a crash,
+an exception or a scan over 1.5 seconds. The same fuzzer ends the process of the old code within seconds.
 
 The custom pool (`DoucTrustMemoryPool`, `IMemoryPool`) is deleted. All buffering uses
 `ArrayPool<byte>.Shared` through `PooledChunkReader` (64 KB windows plus keyword overlap, explicit counts, one
@@ -123,6 +125,9 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 | DT-059 | Client file names with deceptive characters | Low | Fixed |
 | DT-060 | The expected extension `.jpeg` refuses every file | Low | Fixed |
 | DT-061 | PowerPoint encryption marker swapped | High | Fixed |
+| DT-062 | A small PDF overflows the stack of the parser and ends the process | High | Fixed |
+| DT-063 | A small PDF keeps the parser busy for minutes or fills the memory | High | Fixed |
+| DT-064 | Damaged PDF files cause an exception instead of a verdict | Low | Fixed |
 
 ---
 
@@ -817,6 +822,39 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 - Status: Fixed
 - Commit: `360023b`
 
+### DT-062 — A small PDF overflows the stack of the parser and ends the process
+- Severity: High
+- CWE: CWE-674, CWE-789
+- Location: DocuTrustPdfScanner.cs (every call into PdfPig 0.1.16)
+- Description: While it opens a file, PdfPig expands the page tree and the tree of named destinations by recursion, reads the length of a stream from another object by recursion, and follows an object that is only a reference without a limit. For a cross-reference stream it reserves one row on the stack from the field widths in the file, also when their sum is negative. None of this is needed to find threats. The upgrade of DT-028 fixed other cases.
+- Attack scenario / PoC: a file of about 400 bytes whose name tree lists itself (`/Kids [4 0 R]` in object 4), or with `/W [1 -9 2]`. In .NET a stack overflow cannot be caught, so one upload ends the web server process.
+- Fix: `PdfPreflight` reads the raw bytes first and finds every `/Kids`, every object that is only a reference, and every object stream without a filter. PdfPig sees the file through `PdfParserStream`, which replaces one letter of `/Kids` (same length, so no offset moves) and shows those objects as a name. `PdfTreeCheck` walks both trees without recursion, and `PdfObjectResolver` follows the references, at most eight. `PdfDecodeLimiter` hides `/Kids` in compressed objects and refuses impossible field widths. `PdfParserStream` stops any other recursion that reads the file before the stack is full. Forms that could be read in two ways are refused.
+- Regression test: PdfParserHazardTests, PdfPreflightTests, PdfParserStreamTests, PdfDecodeLimiterTests
+- Status: Fixed. PdfPig's development branch no longer has these problems, but no stable release contains the fixes yet. Update when 0.1.17 is released; the guard can stay as a second line of defence.
+- Commit: `3c05512`
+
+### DT-063 — A small PDF keeps the parser busy for minutes or fills the memory
+- Severity: High
+- CWE: CWE-400, CWE-770
+- Location: DocuTrustPdfScanner.cs, ScanLimits.cs
+- Description: A name tree in which every level lists the next one twice doubles the work with each of its levels, and a loop of 5,000 pages took 11 seconds and 1 GB. PdfPig also makes lists as long as the numbers in `/Index`, `/Size` and `/N` say. The time limit of DT-039 was only checked between the calls into PdfPig, so it could not stop any of them.
+- Attack scenario / PoC: 2 KB with 40 levels need 2^40 steps; `/Index [0 2000000000]` in 471 bytes.
+- Fix: The trees are hidden and checked as in DT-062, where a branch that is reached twice is refused. Declared counts are limited before PdfPig reads them (5,000,000 cross-reference entries for the whole document, 200,000 objects in one object stream). `PdfParserStream` checks the time limit whenever PdfPig reads.
+- Regression test: PdfParserHazardTests.TimeLimit_InterruptsTheParser (the old code was still busy after more than a minute with a limit of 0.3 seconds) and the tests of DT-062
+- Status: Fixed
+- Commit: `3c05512`
+
+### DT-064 — Damaged PDF files cause an exception instead of a verdict
+- Severity: Low
+- CWE: CWE-755
+- Location: DocuTrustPdfScanner.cs (`InspectStructure`)
+- Description: PdfPig reads most objects only when somebody asks for them. An error in such an object came out of `ScanAsync` as `DocuTrustValidationException`, which stands for a failure of the scan and not of the file.
+- Attack scenario / PoC: 300,000 nested arrays in a compressed object. An application that treats the exception as a server error reports a fault that any user can cause.
+- Fix: Every error that the content causes is now the verdict "The PDF file is damaged". Cancellation and errors of the upload itself are still thrown. A stream that cannot seek is refused with `IsScanned = false`.
+- Regression test: PdfParserHazardTests
+- Status: Fixed
+- Commit: `3c05512`, `63eb0ea`
+
 ---
 
 ## Breaking changes / Recommendations
@@ -848,6 +886,7 @@ only XML doc comments changed). The following
 | B17 | A legacy Office file is refused when its structure cannot be read, when it is not a Word, Excel or PowerPoint document, or when the stream is not seekable (`IsScanned = false`). | DT-057, DT-058 |
 | B18 | Fewer files are flagged: ordinary `.ppt` files, text with the words `Shell` or `Execute` in `.doc`/`.xls`, and `tel:` links. | DT-049, DT-058, DT-061 |
 | B19 | Building the repository needs the .NET 10 SDK. | – |
+| B20 | Unusual PDF files are refused: page or name trees that contain a loop or more than 1,000 levels, object streams described in an unusual way, and uncompressed object streams in an encrypted file (PyMuPDF can write these). | DT-062, DT-063 |
 
 Recommendations (not implemented; additive or outside the library's scope). The earlier ones about a public scanner,
 options, legacy parsing, ActiveX, data connections and pinned actions are done in 1.3.0:
@@ -867,15 +906,16 @@ options, legacy parsing, ActiveX, data connections and pinned actions are done i
 
 - **Uncatchable failures in third-party parsers.** PdfPig, the OpenXML SDK, System.IO.Packaging and OpenMcdf (via
   FileSignatures) parse hostile input in-process. A `StackOverflowException` or native crash terminates the host and
-  cannot be caught. DT-028/DT-035 remove the known cases; the raw pre-scan keeps obviously hostile PDFs away from
-  PdfPig; only process isolation (Recommendation 1) removes the class.
-- **Timeouts are cooperative.** The 2-minute budget is checked between steps. A single long synchronous call into
-  PdfPig (`PdfDocument.Open`, page parsing) or the OpenXML SDK cannot be interrupted mid-call.
+  cannot be caught. DT-028, DT-035 and DT-062 remove the known cases; only process isolation (Recommendation 1) removes
+  the class.
+- **Timeouts are cooperative.** The 2-minute budget is checked between steps and whenever PdfPig reads the file
+  (DT-063). A long calculation inside PdfPig that reads nothing, or a call into the OpenXML SDK, cannot be interrupted.
 - **PDF parser differentials.** The structural walk sees the document as PdfPig parses it (lenient mode). Another reader
   can repair a damaged file in another way. The raw scan and the scan of all compressed objects (DT-050, DT-052) reduce
   this, because they do not depend on how objects are linked. Behaviour in Adobe Acrobat was not tested.
 - **PDF false positives (fail closed).** The raw scan flags dangerous names anywhere outside stream bodies, so a benign
-  PDF that uses e.g. `/JS` or `/AA` as a resource name, or in a comment or string, is rejected.
+  PDF that uses e.g. `/JS` or `/AA` as a resource name, or in a comment or string, is rejected. So is a PDF whose
+  uncompressed page text contains `/First` followed by a number (DT-062).
 - **Dangling references** are recognised through PdfPig's exception message text. If a future PdfPig changes that
   message, such PDFs fail closed (no fail-open).
 - **Decryptable encrypted PDFs:** strings and streams are encrypted, so the raw scan only sees dictionary keys; the

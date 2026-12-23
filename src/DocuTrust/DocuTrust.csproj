@@ -18,7 +18,7 @@
     <PackageLicenseFile>LICENSE</PackageLicenseFile>
     
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>Content scanning is now public: IDocuTrustContentScanner finds macros, scripts and other active content in PDF, Word, Excel and PowerPoint files, with limits you can set. 14 security fixes, fewer false alarms on .doc, .xls and .ppt files, faster scans of large files, and a build for .NET 10. Some files and file names that passed before are refused now. See https://github.com/saa-999/DocuTrust.NET/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <PackageReleaseNotes>Content scanning is now public: IDocuTrustContentScanner finds macros, scripts and other active content in PDF, Word, Excel and PowerPoint files, with limits you can set. 17 security fixes, fewer false alarms on .doc, .xls and .ppt files, faster scans of large files, and a build for .NET 10. Some files and file names that passed before are refused now. See https://github.com/saa-999/DocuTrust.NET/blob/main/CHANGELOG.md</PackageReleaseNotes>
     <PackageIcon>icon.png</PackageIcon>
 
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
