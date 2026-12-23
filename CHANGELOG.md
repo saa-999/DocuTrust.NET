@@ -30,12 +30,14 @@ In PDF files:
 - Base addresses, article threads, external stream data and file references on a network share are checked (DT-051).
 - The names in every compressed object are checked, also in objects that nothing refers to (DT-052).
 - A small file can no longer crash the process with a page tree, name tree or reference that leads back to itself (DT-062), or keep a scan busy for minutes (DT-063). The time limit now stops the PDF parser too.
+- An object with more than one value is refused, because programs disagree on which one counts (DT-066).
 
 In Word, Excel and PowerPoint files:
 
 - Packages that two programs could read in different ways are refused (DT-053).
 - Imported HTML and RTF (DT-054), ActiveX controls, ribbon callbacks and data connections that refresh by themselves (DT-055) are refused.
 - The targets of Word field codes such as `INCLUDEPICTURE` are checked (DT-056).
+- Word field codes are read the way Word reads them. A DDE field could be hidden behind deleted or hidden text, in ordinary text, or in alternative content (DT-065).
 - Embedded OLE objects (DT-057) and `.doc`, `.xls` and `.ppt` files (DT-058) are read by their structure instead of searched for a few words. This finds Excel 4.0 macros, linked objects and run-program actions.
 
 Everywhere:

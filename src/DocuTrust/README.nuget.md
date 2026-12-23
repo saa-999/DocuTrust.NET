@@ -19,7 +19,7 @@ Both fail closed: a file that is damaged, encrypted, too large or cannot be read
 
 - **Content scanning is public.** `IDocuTrustContentScanner` gives your code the PDF and Office scanners that used to be internal.
 - **Limits are yours to set.** `AddDocuTrust(options => ...)` changes the file size, the decompressed size and the time a scan may take.
-- **17 security fixes.** Among them: small PDF files that crashed the whole process, scripts hidden behind indirect PDF values, macros hidden by duplicate ZIP entries, Excel 4.0 macros in `.xls` files, and file names that show another extension than they have.
+- **19 security fixes.** Among them: small PDF files that crashed the whole process, Word DDE fields disguised with deleted or hidden text, scripts hidden behind indirect PDF values, macros hidden by duplicate ZIP entries, Excel 4.0 macros in `.xls` files, and file names that show another extension than they have.
 - **Fewer false alarms.** Ordinary `.ppt` files are no longer reported as password-protected, and a `.doc` or `.xls` file is no longer refused for containing the word "Shell".
 - **Faster on large files.** A PDF with a 32 MB image scans about 25 times faster.
 - **.NET 10** is supported next to .NET 8.
@@ -177,7 +177,7 @@ Both can be shared between threads.
 - **It is not an antivirus.** It finds active content, not known malware, and it cannot know about a flaw in one particular PDF reader. For high-risk uploads, run an antivirus engine as well.
 - **Some harmless files are refused.** A form with calculation scripts, a workbook with your own macros and a PDF with an attachment all look like the real threat. That includes electronic invoices that carry their XML inside the PDF.
 - **Only PDF and Office files are scanned.** Images, HTML, RTF, CSV and archives are not clean, because nobody looked inside.
-- **Not covered inside Office files:** WordBasic macros from Word 95 and older, task-pane add-ins, hyperlinks in legacy files, and field codes that a fast-saved `.doc` file stores in several pieces.
+- **Not covered inside Office files:** WordBasic macros from Word 95 and older, task-pane add-ins, hyperlinks in legacy files, and `.doc` field codes that are stored in several pieces or disguised with deleted or hidden text.
 - **The parsers run in your process.** The time limit stops the PDF parser wherever it reads the file, but it cannot interrupt a single long call into the Office parser. A bug in a parser can still end your process. If you scan files from strangers all day, do it in a separate worker with a memory limit.
 
 ## Performance

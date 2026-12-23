@@ -25,6 +25,6 @@ docs/                     Guides and API reference
 | Keyword search | `KeywordSet`, `PooledChunkReader` |
 | PDF | `PdfRawScanner` (bytes), `PdfStructureWalker` and `PdfObjectStreamScanner` (objects), `PdfThreatRules`, `PdfObjectResolver` |
 | Protection of the PDF parser | `PdfPreflight` with `PdfNameMatcher` and `PdfSyntax` (before parsing), `PdfParserStream` and `PdfDecodeLimiter` (while parsing), `PdfTreeCheck` (after parsing) |
-| `.docx`, `.xlsx`, `.pptx` | `ZipPreflight`, `OfficePackageInspector`, `PackageModel`, `OfficeXmlContentScanner`, `FieldInstruction`, `SafeXml` |
+| `.docx`, `.xlsx`, `.pptx` | `ZipPreflight`, `OfficePackageInspector`, `PackageModel`, `OfficeXmlContentScanner`, `WordFieldReader` with `WordHiddenStyles` and `FieldInstruction` (Word fields), `OfficeXml`, `SafeXml` |
 | `.doc`, `.xls`, `.ppt` and OLE objects | `CompoundFile` (reader), `CompoundFileInspector`, `LegacyWordRules`, `LegacyExcelRules`, `LegacyPowerPointRules` |
 | Limits | `ScanLimits`, `BoundedReadStream` |

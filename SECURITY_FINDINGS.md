@@ -42,18 +42,20 @@ Empirical probes run before the fixes (scratch program, not committed):
 | Severity | Total | Fixed | Not an issue | Open – Recommendation |
 | --- | --- | --- | --- | --- |
 | Critical | 0 | 0 | 0 | 0 |
-| High | 22 | 22 | 0 | 0 |
-| Medium | 22 | 22 | 0 | 0 |
+| High | 23 | 23 | 0 | 0 |
+| Medium | 23 | 23 | 0 | 0 |
 | Low | 15 | 15 | 0 | 0 |
 | Info | 5 | 2 | 3 | 0 |
-| **Total** | **64** | **61** | **3** | **0** |
+| **Total** | **66** | **63** | **3** | **0** |
 
 DT-044 to DT-047 were added in December 2026 on `fix/security-hardening-2026-12`, against `c71aca7`. DT-043 was
-merged and reverted in November 2026 and is restored for 1.3.0. DT-048 to DT-064 come from a second review in December
+merged and reverted in November 2026 and is restored for 1.3.0. DT-048 to DT-066 come from a second review in December
 2026, on `security/hardening-and-performance`, against `62c6b5f` (1.2.0). Their new tests were run against the old code to
 see them fail, and the Office scanner was checked with 17 files written by Word, Excel and PowerPoint. DT-062 to DT-064 were found by
 fuzzing. After the fix, more than 700,000 damaged PDF files and 100,000 damaged Office files were scanned without a crash,
 an exception or a scan over 1.5 seconds. The same fuzzer ends the process of the old code within seconds.
+DT-065 and DT-066 were found by reviewing the finished changes. How Word reads each field form was measured with Word itself.
+With these two fixes, another 340,000 damaged PDF files and 117,000 damaged Office files caused no crash and no exception.
 
 The custom pool (`DoucTrustMemoryPool`, `IMemoryPool`) is deleted. All buffering uses
 `ArrayPool<byte>.Shared` through `PooledChunkReader` (64 KB windows plus keyword overlap, explicit counts, one
@@ -128,6 +130,8 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 | DT-062 | A small PDF overflows the stack of the parser and ends the process | High | Fixed |
 | DT-063 | A small PDF keeps the parser busy for minutes or fills the memory | High | Fixed |
 | DT-064 | Damaged PDF files cause an exception instead of a verdict | Low | Fixed |
+| DT-065 | Word field codes that Word reads differently hide DDE | High | Fixed |
+| DT-066 | PDF objects with several values hide a link target | Medium | Fixed |
 
 ---
 
@@ -855,6 +859,29 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 - Status: Fixed
 - Commit: `3c05512`, `63eb0ea`
 
+### DT-065 — Word field codes that Word reads differently hide DDE
+- Severity: High
+- CWE: CWE-436, CWE-693
+- Location: OfficeXmlContentScanner.cs, FieldInstruction.cs; new: WordFieldReader.cs, WordHiddenStyles.cs, OfficeXml.cs
+- Description: The scanner joined the text of the `w:instrText` elements and judged the result. Word does more: it also uses ordinary text (`w:t`) in the code, separates words at tabs, line breaks and paragraph marks, and skips deleted, moved and hidden text, unknown elements and the alternatives it does not need. Wherever the two differed, a DDE or remote-file field could be hidden. This also worked in 1.2.0.
+- Attack scenario / PoC: a field whose code `DDEAUTO …` is written in `w:t`, or stands behind a deleted `QUOTE z`, was reported as clean. 19 such forms are in the regression tests. Word's reading of each was measured with harmless `PAGE` and `QUOTE` fields.
+- Fix: `WordFieldReader` rebuilds the code that Word runs. A code with deletions is judged with and without them. A code that is partly hidden, or contains alternatives or unknown elements, has no single meaning and is refused. An attribute counts only in the namespace that Word reads.
+- The same review tightened DT-058: `.doc` fields with padding, nested fields or a target further away than is read, network paths that an `.xls` file stores without encoding, and compound file headers with values that readers interpret differently.
+- Regression test: OfficeFieldEvasionTests, LegacyStructureTests
+- Status: Fixed
+- Commit: `e7c8d2a`, `4c30ec1`
+
+### DT-066 — PDF objects with several values hide a link target
+- Severity: Medium
+- CWE: CWE-436
+- Location: PdfRawScanner.cs, PdfObjectResolver.cs
+- Description: An object must hold one value. When it holds several, PdfPig uses the last one and other readers use the first, so the checks ran on a value that the reader never uses. This also worked in 1.2.0. Dangerous names such as `/Launch` were still found by the raw scan.
+- Attack scenario / PoC: `4 0 obj << /S /URI /URI (file:///…) >> << /S /URI /URI (https://…) >> endobj` was reported as clean.
+- Fix: The raw scan counts the values of every object. More than one, or a dictionary or array that is still open at the end, is refused. An object that holds a word instead of a value is refused as damaged.
+- Regression test: PdfAmbiguousObjectTests
+- Status: Fixed
+- Commit: `88f91c4`
+
 ---
 
 ## Breaking changes / Recommendations
@@ -887,6 +914,7 @@ only XML doc comments changed). The following
 | B18 | Fewer files are flagged: ordinary `.ppt` files, text with the words `Shell` or `Execute` in `.doc`/`.xls`, and `tel:` links. | DT-049, DT-058, DT-061 |
 | B19 | Building the repository needs the .NET 10 SDK. | – |
 | B20 | Unusual PDF files are refused: page or name trees that contain a loop or more than 1,000 levels, object streams described in an unusual way, and uncompressed object streams in an encrypted file (PyMuPDF can write these). | DT-062, DT-063 |
+| B21 | Files that programs read differently are refused: Word field codes with alternatives, unknown elements or partly hidden text, PDF objects with more than one value, and compound files with unusual header values. | DT-065, DT-066 |
 
 Recommendations (not implemented; additive or outside the library's scope). The earlier ones about a public scanner,
 options, legacy parsing, ActiveX, data connections and pinned actions are done in 1.3.0:
@@ -921,7 +949,11 @@ options, legacy parsing, ActiveX, data connections and pinned actions are done i
 - **Decryptable encrypted PDFs:** strings and streams are encrypted, so the raw scan only sees dictionary keys; the
   structural walk sees decrypted objects through PdfPig.
 - **Legacy Office:** not covered are field instructions that a fast-saved `.doc` stores in several pieces (the piece table is
-  not followed), hyperlink targets in the property streams, and WordBasic macros of Word 95 and older.
+  not followed), hyperlink targets in the property streams, and WordBasic macros of Word 95 and older. Deleted or hidden text
+  inside a `.doc` field code is judged like any other text, because the formatting data is not read, so it can still
+  disguise the name of a field.
+- **Attached templates:** any external template is refused, also one on a local drive. Documents made from some of
+  Word's own templates (Origin and Adjacency letters) have such a link.
 - **Office add-ins:** task-pane web extensions are not judged.
 - **PDF decoding cost:** the decompression limits bound memory, not CPU. Each Flate stream is inflated once to
   measure it and again by PdfPig, so within the 256 MB budget a scan can spend up to about twice the inflation
