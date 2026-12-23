@@ -55,9 +55,10 @@ Everywhere:
 
 ### Faster
 
-- Scan of a PDF with a 32 MB image: 25 times faster. Scan of a PDF manual with 6,842 pages: 30 % less time. Scan of a `.doc` with 19 MB of text: 3.8 times faster.
+- Scan of a PDF with a 32 MB image: 25 times faster. Scan of a PDF manual with 6,842 pages: about the same time to 30 % less, with half the memory. Scan of a `.doc` with 19 MB of text: 3.8 times faster.
 - Check of a ZIP directory with 60,000 entries in an unbuffered file: 325 ms before, 2.6 ms now.
 - Scan of a workbook with 60,000 formulas: 80 % less memory allocated.
+- Slower: a small PDF exported from Word or Excel takes up to twice as long (1 to 8 ms more), because its compressed objects are checked now.
 
 ### Project
 

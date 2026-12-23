@@ -190,9 +190,9 @@ Scan time compared with 1.2.0 on the same machine, .NET 8, both versions taking 
 | `.doc` with 19 MB of text | 3.8 times faster |
 | `.docx` with 4,000 parts | 14 % less |
 | Ordinary `.docx`, `.xlsx`, `.pptx` | about the same |
-| PDF manual with 6,842 pages (45 MB) | 30 % less |
+| PDF manual with 6,842 pages (45 MB) | about the same to 30 % less, with half the memory allocated |
 | Small PDF with 20 links | about the same |
-| PDF of 150 KB exported from Word or Excel | 35 to 40 % more (4 to 8 ms), because the objects inside its compressed streams are checked too |
+| PDF of 150 KB exported from Word or Excel | up to twice as long (1 to 8 ms more), because the objects inside its compressed streams are checked too |
 
 Large files are read in blocks of 64 KB from a shared pool, so the raw scan of a large PDF does not load it into memory. The keyword search uses one automaton, so its cost does not grow with the number of keywords.
 
