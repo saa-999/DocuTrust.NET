@@ -74,6 +74,39 @@ public class ValidatorTests
         Assert.True(result.IsValid, result.Message);
     }
 
+    // DT-060: the detected type is always reported as "jpg", so asking for ".jpeg" refused every JPEG file.
+    [Theory]
+    [InlineData(".jpeg")]
+    [InlineData("JPEG")]
+    [InlineData(".jpg")]
+    [InlineData(" .jpg ")]
+    public async Task ExpectedExtensionWithAnotherSpelling_IsValid(string expected)
+    {
+        var validator = new DocuTrustFileScanner();
+
+        var upload = await validator.ValidateFileAsync(TestFiles.FormFile(Jpeg, "photo.jpg"), expected);
+        var stream = await validator.ValidateFileStreamAsync(new MemoryStream(Jpeg), expected, default);
+
+        Assert.True(upload.IsValid, upload.Message);
+        Assert.True(stream.IsValid, stream.Message);
+    }
+
+    [Theory]
+    [InlineData(".png")]
+    [InlineData(".tiff")]
+    [InlineData(".")]
+    [InlineData(" ")]
+    public async Task ExpectedExtensionOfAnotherType_IsInvalid(string expected)
+    {
+        var validator = new DocuTrustFileScanner();
+
+        var upload = await validator.ValidateFileAsync(TestFiles.FormFile(Jpeg, "photo.jpg"), expected);
+        var stream = await validator.ValidateFileStreamAsync(new MemoryStream(Jpeg), expected, default);
+
+        Assert.False(upload.IsValid);
+        Assert.False(stream.IsValid);
+    }
+
     [Theory]
     [InlineData("photo.jpg")]
     [InlineData("photo.jpeg")]
