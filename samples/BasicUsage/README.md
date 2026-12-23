@@ -4,7 +4,7 @@ A console app that runs the public DocuTrust.NET API against a few in-memory fil
 
 ## Run it
 
-You need the .NET 8 SDK. From the repository root:
+You need the .NET 10 SDK. From the repository root:
 
 ```bash
 dotnet run --project samples/BasicUsage
@@ -14,7 +14,7 @@ The sample references `src/DocuTrust` directly, so it always builds against the 
 
 ## What each step shows
 
-1. Registers DocuTrust with `AddDocuTrust()` and resolves `IDocuTrustFileValidator` from the container.
+1. Registers DocuTrust with `AddDocuTrust()` and resolves `IDocuTrustFileValidator` and `IDocuTrustContentScanner` from the container.
 2. Validates an `IFormFile` whose bytes and file name are both PDF. It passes.
 3. Sends PNG bytes named `report.pdf`. The magic bytes win and validation fails.
 4. Sends PDF bytes named `invoice.exe`. The bytes match, but the client file name does not, so validation fails.
@@ -22,6 +22,7 @@ The sample references `src/DocuTrust` directly, so it always builds against the 
 6. Validates a `MemoryStream` with `ValidateFileStreamAsync` and shows that the stream position is restored.
 7. Writes a temp file, validates it with `ValidateFilePathAsync`, then detects its type with `GetFileTypeAsync`.
 8. Catches the `DocuTrustValidationException` thrown for a missing file.
+9. Validates and then scans a PDF that runs a script when it is opened. Validation passes, because it is a real PDF. The scan refuses it.
 
 A file of the wrong type returns `IsValid = false`. Bad input such as a null argument or a missing file throws `DocuTrustValidationException`.
 
@@ -44,4 +45,8 @@ A file of the wrong type returns `IsValid = false`. Bad input such as a null arg
 7b. Detected type -> IsValid=True, Type=application/pdf (pdf)
    [DocuTrust] Validation successful: application/pdf (pdf).
 8. Missing file -> DocuTrustValidationException: Validation failed for the provided path.
+9a. Validation of a PDF with a script -> IsValid=True, Type=application/pdf (pdf)
+   [DocuTrust] Validation successful: application/pdf (pdf).
+9b. Scan of the same file -> IsClean=False
+   Embedded JavaScript (/JavaScript) found in raw file content.
 ```

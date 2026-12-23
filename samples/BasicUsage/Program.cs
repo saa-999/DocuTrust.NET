@@ -10,13 +10,14 @@ using Microsoft.Extensions.DependencyInjection;
 byte[] pdfBytes = Encoding.ASCII.GetBytes("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
 byte[] pngBytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52];
 
-// Step 1: register DocuTrust and resolve the validator.
-// In ASP.NET Core you call builder.Services.AddDocuTrust() and inject IDocuTrustFileValidator instead.
+// Step 1: register DocuTrust and resolve the validator and the content scanner.
+// In ASP.NET Core you call builder.Services.AddDocuTrust() and inject the two interfaces instead.
 var services = new ServiceCollection();
 services.AddDocuTrust();
 using var provider = services.BuildServiceProvider();
 using var scope = provider.CreateScope();
 var validator = scope.ServiceProvider.GetRequiredService<IDocuTrustFileValidator>();
+var scanner = scope.ServiceProvider.GetRequiredService<IDocuTrustContentScanner>();
 
 // Step 2: validate an upload whose bytes and name both say PDF. This passes.
 IFormFile upload = ToFormFile(pdfBytes, "report.pdf");
@@ -65,6 +66,13 @@ catch (DocuTrustValidationException ex)
 {
     Console.WriteLine($"8. Missing file -> {nameof(DocuTrustValidationException)}: {ex.Message}");
 }
+
+// Step 9: a PDF that runs a script when it is opened. It is a real PDF, so validation passes; the scan refuses it.
+byte[] scriptPdf = Encoding.ASCII.GetBytes("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /OpenAction << /S /JavaScript /JS (app.alert\\(1\\)) >> >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+Print("9a. Validation of a PDF with a script", await validator.ValidateFileAsync(ToFormFile(scriptPdf, "invoice.pdf"), ".pdf"));
+DocuTrustFileCheckResult scan = await scanner.ScanAsync(ToFormFile(scriptPdf, "invoice.pdf"));
+Console.WriteLine($"9b. Scan of the same file -> IsClean={scan.IsClean}");
+Console.WriteLine($"   {scan.Message}");
 
 static IFormFile ToFormFile(byte[] content, string fileName)
     => new FormFile(new MemoryStream(content), 0, content.Length, "file", fileName);
