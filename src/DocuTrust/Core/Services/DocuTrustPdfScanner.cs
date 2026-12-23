@@ -104,7 +104,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         {
             if (limiter.Violation is { } violation)
                 return LimitExceeded(violation);
-            return new DocuTrustFileCheckResult { IsClean = false, Message = "A secure processing error occurred.", IsScanned = true };
+            return new DocuTrustFileCheckResult { IsClean = false, Message = "The PDF file is damaged: it cannot be parsed.", IsScanned = true };
         }
 
         using (pdf)
