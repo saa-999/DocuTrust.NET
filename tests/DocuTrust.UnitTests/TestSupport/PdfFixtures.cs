@@ -15,10 +15,10 @@ internal static class PdfFixtures
         var offsets = new List<int>();
         for (int i = 0; i < objects.Count; i++)
         {
-            offsets.Add(Encoding.Latin1.GetByteCount(sb.ToString()));
+            offsets.Add(sb.Length); // Latin-1: one byte per character
             sb.Append($"{i + 1} 0 obj\n{objects[i]}\nendobj\n");
         }
-        int xref = Encoding.Latin1.GetByteCount(sb.ToString());
+        int xref = sb.Length;
         sb.Append($"xref\n0 {objects.Count + 1}\n0000000000 65535 f \n");
         foreach (var offset in offsets)
             sb.Append($"{offset:D10} 00000 n \n");

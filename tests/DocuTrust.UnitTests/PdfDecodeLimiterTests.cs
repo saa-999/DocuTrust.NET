@@ -92,4 +92,78 @@ public class PdfDecodeLimiterTests
         Assert.Throws<ScanLimitExceededException>(() => flate.Decode(big, Dictionary("FlateDecode"), DefaultFilterProvider.Instance, 0));
         Assert.Throws<ScanLimitExceededException>(() => flate.Decode(small, Dictionary("FlateDecode"), DefaultFilterProvider.Instance, 0));
     }
+
+    // ----- DT-062 and DT-063: cross-reference streams and hidden trees -----
+
+    private static DictionaryToken CrossReferences(double[] widths, double size, params double[] index)
+    {
+        var entries = new Dictionary<NameToken, IToken>
+        {
+            [NameToken.W] = Numbers(widths),
+            [NameToken.Size] = new NumericToken(size),
+        };
+        if (index.Length > 0)
+            entries[NameToken.Index] = Numbers(index);
+        return new DictionaryToken(entries);
+    }
+
+    private static ArrayToken Numbers(double[] values) => new(values.Select(v => (IToken)new NumericToken(v)).ToArray());
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(-0.5)]
+    [InlineData(9)]
+    [InlineData(2147483647)]
+    public void FieldWidthThatNoFileHas_IsRefused(double width)
+    {
+        var limiter = new PdfDecodeLimiter(PdfScanLimits.Default);
+
+        Assert.Throws<ScanLimitExceededException>(() => limiter.GetFilters(CrossReferences([1, width, 2], size: 10)));
+        Assert.Contains("field widths", limiter.Violation);
+    }
+
+    [Theory]
+    [InlineData(5_000_001, new double[0])]
+    [InlineData(10, new double[] { 0, 5_000_001 })]
+    [InlineData(10, new double[] { 0, 3_000_000, 9, 3_000_000 })]
+    public void MoreDeclaredObjectsThanAnyFileHas_AreRefused(double size, double[] index)
+    {
+        var limiter = new PdfDecodeLimiter(PdfScanLimits.Default);
+
+        Assert.Throws<ScanLimitExceededException>(() => limiter.GetFilters(CrossReferences([1, 4, 2], size, index)));
+        Assert.Contains("too many objects", limiter.Violation);
+    }
+
+    [Fact]
+    public void DeclaredObjects_AreCountedAcrossTheDocument()
+    {
+        var limiter = new PdfDecodeLimiter(PdfScanLimits.Default);
+        limiter.GetFilters(CrossReferences([1, 4, 2], size: 4_000_000));
+
+        Assert.Throws<ScanLimitExceededException>(() => limiter.GetFilters(CrossReferences([1, 4, 2], size: 4_000_000)));
+    }
+
+    [Theory]
+    [InlineData(true, "<< /Kid\u0001 [2 0 R] >>")]
+    [InlineData(false, "<< /Kids [2 0 R] >>")]
+    public void Kids_AreHiddenInDecodedObjectsOnlyOnRequest(bool hideTrees, string expected)
+    {
+        var limiter = new PdfDecodeLimiter(PdfScanLimits.Default, hideTrees);
+        var filter = Assert.Single(limiter.GetNamedFilters([NameToken.FlateDecode]));
+
+        var decoded = filter.Decode(PdfFixtures.Flate("<< /Kids [2 0 R] >>"u8.ToArray()), Dictionary("FlateDecode"), DefaultFilterProvider.Instance, 0);
+
+        Assert.Equal(expected, Encoding.Latin1.GetString(decoded.Span));
+    }
+
+    [Fact]
+    public void ReservedNameInDecodedObjects_IsRefused()
+    {
+        var limiter = new PdfDecodeLimiter(PdfScanLimits.Default, hideTrees: true);
+        var filter = Assert.Single(limiter.GetNamedFilters([NameToken.FlateDecode]));
+        var encoded = PdfFixtures.Flate("<< /Kid\u0001 1 >>"u8.ToArray());
+
+        Assert.Throws<ScanLimitExceededException>(() => filter.Decode(encoded, Dictionary("FlateDecode"), DefaultFilterProvider.Instance, 0));
+        Assert.Contains("reserved", limiter.Violation);
+    }
 }

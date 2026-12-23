@@ -32,6 +32,8 @@ internal sealed class PdfObjectResolver
             try
             {
                 token = _pdf.Structure.GetObject(reference.Data)?.Data;
+                if (token is NameToken name && PdfPreflight.TryReadHiddenReference(name, out var hidden))
+                    token = new IndirectReferenceToken(hidden);
             }
             catch (InvalidOperationException ex) when (ex.Message.StartsWith("Could not find the object", StringComparison.Ordinal))
             {

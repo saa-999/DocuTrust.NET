@@ -462,11 +462,10 @@ internal sealed class PdfRawScanner
         }
     }
 
-    // ISO 32000-1 §7.2.2: white-space and delimiter characters; everything else is "regular".
-    private static bool IsRegular(byte b) => !IsWhiteSpace(b) && b is not
-        ((byte)'(' or (byte)')' or (byte)'<' or (byte)'>' or (byte)'[' or (byte)']' or (byte)'{' or (byte)'}' or (byte)'/' or (byte)'%');
+    // ISO 32000-1 §7.2.2: everything that is neither white space nor a delimiter is "regular".
+    private static bool IsRegular(byte b) => !PdfSyntax.IsWhiteSpace(b) && !PdfSyntax.IsDelimiter(b);
 
-    private static bool IsWhiteSpace(byte b) => b is 0x00 or 0x09 or 0x0A or 0x0C or 0x0D or 0x20;
+    private static bool IsWhiteSpace(byte b) => PdfSyntax.IsWhiteSpace(b);
 
     private static int? HexValue(byte b) => b switch
     {

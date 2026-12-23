@@ -74,65 +74,75 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
     }
 
     /// <summary>
-    /// One raw pass over the bytes (size, header, dangerous names), then exactly one PdfPig parse that serves both
-    /// the structural checks and, when requested, text extraction.
+    /// One raw pass over the bytes (size, header, dangerous names, traps for the parser), then one PdfPig parse with
+    /// the trees hidden for the structural checks. Text extraction needs the page tree, so it opens the file again,
+    /// after the checks have shown that the tree is safe to expand.
     /// </summary>
     private async Task<DocuTrustFileCheckResult> ScanCoreAsync(IFormFile file, Func<PdfDocument, DocuTrustFileCheckResult>? extract, CancellationToken token)
     {
         // Raw bytes first: obviously hostile files never reach the parser, and objects the parser never
         // surfaces (unreferenced, older incremental revisions) are still seen.
-        var rawThreat = await RawScanAsync(file, token);
+        var preflight = new PdfPreflight(_limits.MaxObjects);
+        var rawThreat = await RawScanAsync(file, preflight, token);
         if (rawThreat != null)
             return rawThreat;
 
-        // Every stream PdfPig decodes goes through the limiter, which refuses decompression bombs before the
-        // decoded bytes are allocated. Its verdict is checked after each PdfPig call because the lenient parser
-        // may swallow the exception and continue without the stream (which would hide its objects).
-        var limiter = new PdfDecodeLimiter(_limits);
         using var stream = file.OpenReadStream();
-        PdfDocument pdf;
+        if (!stream.CanSeek)
+            return new DocuTrustFileCheckResult { IsClean = false, Message = "PDF scanning requires a seekable stream.", IsScanned = false };
+        BytePatch[] hideTrees = [.. preflight.KidsPatches, .. preflight.ReferencePatches];
+        Array.Sort(hideTrees, (a, b) => a.Position.CompareTo(b.Position));
+        PdfParserStream guarded = new(stream, hideTrees, token, preflight.PlainObjectStreams);
+        var result = Parse(guarded, new PdfDecodeLimiter(_limits, hideTrees: true), Inspect, token);
+
+        return result.IsClean && extract != null
+            ? Parse(new PdfParserStream(stream, [.. preflight.ReferencePatches], token), new PdfDecodeLimiter(_limits), (pdf, _) => extract(pdf), token)
+            : result;
+
+        DocuTrustFileCheckResult Inspect(PdfDocument pdf, PdfDecodeLimiter limiter) =>
+            InspectStructure(pdf, limiter, token) is { } threat
+                ? new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = pdf.IsEncrypted, Message = threat, IsScanned = true }
+                : new DocuTrustFileCheckResult { IsClean = true, IsEncrypted = pdf.IsEncrypted, Message = "The PDF file passed behavioral analysis.", IsScanned = true };
+    }
+
+    /// <summary>
+    /// Opens the file with PdfPig, runs <paramref name="use"/> on it and disposes <paramref name="stream"/>. Whatever the
+    /// file makes the parser do becomes a verdict; only cancellation and a failure to read the upload itself are thrown.
+    /// </summary>
+    private static DocuTrustFileCheckResult Parse(
+        PdfParserStream stream,
+        PdfDecodeLimiter limiter,
+        Func<PdfDocument, PdfDecodeLimiter, DocuTrustFileCheckResult> use,
+        CancellationToken token)
+    {
+        // Every stream PdfPig decodes goes through the limiter, which refuses decompression bombs before the
+        // decoded bytes are allocated, and every byte it reads comes from the guarded stream. The lenient parser may
+        // swallow their exceptions and carry on without the data (which would hide its objects), so both are asked
+        // again at the end.
+        using var _ = stream;
+        DocuTrustFileCheckResult result;
         try
         {
-            pdf = PdfDocument.Open(stream, new ParsingOptions { FilterProvider = limiter });
+            using var pdf = PdfDocument.Open(stream, new ParsingOptions { FilterProvider = limiter });
+            result = use(pdf, limiter);
         }
-        catch (PdfDocumentEncryptedException) when (limiter.Violation == null)
+        catch (PdfDocumentEncryptedException)
         {
             // The content could not be decrypted, so nothing was scanned: never report it clean.
-            return new DocuTrustFileCheckResult { IsEncrypted = true, Message = "The PDF file is encrypted and cannot be scanned.", IsScanned = false, IsClean = false };
+            result = new DocuTrustFileCheckResult { IsEncrypted = true, Message = "The PDF file is encrypted and cannot be scanned.", IsScanned = false, IsClean = false };
+        }
+        catch (ScanLimitExceededException ex)
+        {
+            result = LimitExceeded(ex.Message);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            if (limiter.Violation is { } violation)
-                return LimitExceeded(violation);
-            return new DocuTrustFileCheckResult { IsClean = false, Message = "The PDF file is damaged: it cannot be parsed.", IsScanned = true };
+            result = new DocuTrustFileCheckResult { IsClean = false, Message = "The PDF file is damaged: it cannot be parsed.", IsScanned = true };
         }
 
-        using (pdf)
-        {
-            DocuTrustFileCheckResult result;
-            try
-            {
-                var threat = InspectStructure(pdf, limiter, token);
-                if (limiter.Violation is { } afterWalk)
-                    return LimitExceeded(afterWalk);
-                if (threat != null)
-                    return new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = pdf.IsEncrypted, Message = threat, IsScanned = true };
-
-                result = extract != null
-                    ? extract(pdf)
-                    : new DocuTrustFileCheckResult { IsClean = true, IsEncrypted = pdf.IsEncrypted, Message = "The PDF file passed behavioral analysis.", IsScanned = true };
-            }
-            catch (Exception) when (limiter.Violation is { } violation)
-            {
-                return LimitExceeded(violation);
-            }
-            catch (ScanLimitExceededException ex)
-            {
-                return LimitExceeded(ex.Message);
-            }
-
-            return limiter.Violation is { } afterExtract ? LimitExceeded(afterExtract) : result;
-        }
+        token.ThrowIfCancellationRequested();
+        stream.ReadFailure?.Throw();
+        return (limiter.Violation ?? stream.Violation) is { } violation ? LimitExceeded(violation) : result;
     }
 
     private string? InspectStructure(PdfDocument pdf, PdfDecodeLimiter limiter, CancellationToken token)
@@ -154,7 +164,8 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
 
         // Every object reachable from the catalog (pages, annotations, outlines, name trees, fields, objects in
         // compressed object streams) — without parsing page content streams.
-        return PdfStructureWalker.FindThreat(catalog, resolver, token, _limits.MaxObjects)
+        return PdfTreeCheck.FindProblem(catalog, resolver, _limits.MaxObjects, token)
+            ?? PdfStructureWalker.FindThreat(catalog, resolver, token, _limits.MaxObjects)
             // Then the names of every compressed object, including those the walk leaves out or cannot reach.
             ?? PdfObjectStreamScanner.FindThreat(pdf, limiter, token);
     }
@@ -199,7 +210,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
 
     private static DocuTrustFileCheckResult LimitExceeded(string message) => new() { IsClean = false, Message = message, IsScanned = true };
 
-    private async Task<DocuTrustFileCheckResult?> RawScanAsync(IFormFile file, CancellationToken token)
+    private async Task<DocuTrustFileCheckResult?> RawScanAsync(IFormFile file, PdfPreflight preflight, CancellationToken token)
     {
         if (file.Length > FileSize.MaxPdfSizeBytes)
             return new DocuTrustFileCheckResult { IsClean = false, Message = "File exceeds maximum safety size limit.", IsScanned = true };
@@ -219,13 +230,18 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
                         return true;
                     validHeader = true;
                     scanner.Feed(window);
+                    preflight.Feed(window, offset);
                     return false;
                 },
                 token).ConfigureAwait(false);
 
             // The raw scan ignores stream bodies, where a complete archive would still open as a ZIP file.
             if (validHeader && !read.LimitExceeded && stream.CanSeek)
+            {
                 holdsZip = ZipPreflight.HasDirectory(stream, _bufferPool);
+                if (scanner.Threat == null && !holdsZip)
+                    preflight.Complete(stream, token);
+            }
         }
         scanner.Complete();
 
@@ -235,7 +251,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         if (!validHeader)
             return new DocuTrustFileCheckResult { IsClean = false, Message = "Invalid PDF header signature.", IsScanned = true };
 
-        var threat = scanner.Threat ?? (holdsZip ? PdfRawScanner.PolyglotMessage : null);
+        var threat = scanner.Threat ?? (holdsZip ? PdfRawScanner.PolyglotMessage : preflight.Problem);
         return threat == null
             ? null
             : new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = scanner.SawEncrypt, Message = threat, IsScanned = true };
@@ -383,7 +399,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
             if (field.TryGet(NameToken.A, out IToken? action) && IsActionMalicious(action, resolver, out message, cancellationToken))
                 return true;
 
-            if (field.TryGet(NameToken.Kids, out IToken? kidsToken) && resolver.Resolve(kidsToken) is ArrayToken kids)
+            if (field.TryGet(PdfPreflight.HiddenKids, out IToken? kidsToken) && resolver.Resolve(kidsToken) is ArrayToken kids)
                 foreach (var kid in kids.Data)
                     pending.Push((kid, depth + 1));
         }

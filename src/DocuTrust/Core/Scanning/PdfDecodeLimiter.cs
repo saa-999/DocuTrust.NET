@@ -21,34 +21,85 @@ internal sealed class PdfDecodeLimiter : IFilterProvider
 {
     private readonly IFilterProvider _inner;
     private readonly PdfScanLimits _limits;
+    private readonly bool _hideTrees;
     private long _decodedTotal;
+    private long _declaredObjects;
 
-    public PdfDecodeLimiter(PdfScanLimits limits) : this(DefaultFilterProvider.Instance, limits)
+    /// <param name="limits">The limits of this scan.</param>
+    /// <param name="hideTrees">
+    /// Hides <c>/Kids</c> in decoded object streams, as <see cref="PdfPreflight"/> does for the rest of the file.
+    /// </param>
+    public PdfDecodeLimiter(PdfScanLimits limits, bool hideTrees = false) : this(DefaultFilterProvider.Instance, limits, hideTrees)
     {
     }
 
-    internal PdfDecodeLimiter(IFilterProvider inner, PdfScanLimits limits)
+    internal PdfDecodeLimiter(IFilterProvider inner, PdfScanLimits limits, bool hideTrees = false)
     {
         _inner = inner;
         _limits = limits;
+        _hideTrees = hideTrees;
     }
 
     /// <summary>The first limit that was exceeded, or null.</summary>
     public string? Violation { get; private set; }
 
-    public IReadOnlyList<IFilter> GetFilters(DictionaryToken dictionary) => Wrap(_inner.GetFilters(dictionary));
+    // PdfPig comes here for cross-reference streams, with or without a filter...
+    public IReadOnlyList<IFilter> GetFilters(DictionaryToken dictionary)
+    {
+        CheckCrossReferences(dictionary);
+        return Wrap(_inner.GetFilters(dictionary), hideTrees: false);
+    }
 
-    public IReadOnlyList<IFilter> GetNamedFilters(IReadOnlyList<NameToken> names) => Wrap(_inner.GetNamedFilters(names));
+    // ...and here for the object streams that have one.
+    public IReadOnlyList<IFilter> GetNamedFilters(IReadOnlyList<NameToken> names) => Wrap(_inner.GetNamedFilters(names), _hideTrees);
 
-    public IReadOnlyList<IFilter> GetAllFilters() => Wrap(_inner.GetAllFilters());
+    public IReadOnlyList<IFilter> GetAllFilters() => Wrap(_inner.GetAllFilters(), hideTrees: false);
 
-    private IReadOnlyList<IFilter> Wrap(IReadOnlyList<IFilter> filters)
+    private IReadOnlyList<IFilter> Wrap(IReadOnlyList<IFilter> filters, bool hideTrees)
     {
         var wrapped = new IFilter[filters.Count];
         for (int i = 0; i < filters.Count; i++)
-            wrapped[i] = filters[i] is LimitedFilter ? filters[i] : new LimitedFilter(filters[i], this);
+            wrapped[i] = filters[i] is LimitedFilter ? filters[i] : new LimitedFilter(filters[i], this, hideTrees && i == filters.Count - 1);
         return wrapped;
     }
+
+    /// <summary>
+    /// Refuses field widths and object counts that no real cross-reference stream has. PdfPig reserves one row on the
+    /// stack without looking at the sign of its length, which ends the process when the length is negative, and it
+    /// makes a list of every declared object number before it looks at the data.
+    /// </summary>
+    private void CheckCrossReferences(DictionaryToken dictionary)
+    {
+        if (!dictionary.TryGet(NameToken.W, out IToken? widthsToken) || widthsToken is not ArrayToken widths)
+            return;
+
+        foreach (var width in widths.Data)
+            if (width is NumericToken number && number.Data is not (>= 0 and <= MaxFieldWidth))
+                throw Fail("PDF cross-reference stream has invalid field widths.");
+
+        if (dictionary.TryGet(NameToken.Index, out IToken? indexToken) && indexToken is ArrayToken index)
+        {
+            for (int i = 1; i < index.Length; i += 2)
+                Declare(index[i]);
+        }
+        else if (dictionary.TryGet(NameToken.Size, out IToken? size))
+        {
+            Declare(size);
+        }
+
+        void Declare(IToken count)
+        {
+            if (count is NumericToken number)
+                _declaredObjects += (long)Math.Clamp(number.Data, 0, MaxDeclaredObjects + 1);
+            if (_declaredObjects > MaxDeclaredObjects)
+                throw Fail("PDF cross-reference stream declares too many objects.");
+        }
+    }
+
+    private const int MaxFieldWidth = 8;
+
+    /// <summary>All cross-reference streams together. PdfPig needs 8 bytes for each.</summary>
+    private const long MaxDeclaredObjects = 5_000_000;
 
     /// <summary>Throws (and records the violation) when decoding <paramref name="filter"/> would exceed a limit.</summary>
     private void CheckBeforeDecode(IFilter filter, ReadOnlyMemory<byte> input)
@@ -206,11 +257,13 @@ internal sealed class PdfDecodeLimiter : IFilterProvider
     {
         private readonly IFilter _inner;
         private readonly PdfDecodeLimiter _limiter;
+        private readonly bool _hideTrees;
 
-        public LimitedFilter(IFilter inner, PdfDecodeLimiter limiter)
+        public LimitedFilter(IFilter inner, PdfDecodeLimiter limiter, bool hideTrees)
         {
             _inner = inner;
             _limiter = limiter;
+            _hideTrees = hideTrees;
         }
 
         public bool IsSupported => _inner.IsSupported;
@@ -218,7 +271,10 @@ internal sealed class PdfDecodeLimiter : IFilterProvider
         public Memory<byte> Decode(Memory<byte> input, DictionaryToken streamDictionary, IFilterProvider filterProvider, int filterIndex)
         {
             _limiter.CheckBeforeDecode(_inner, input);
-            return _inner.Decode(input, streamDictionary, filterProvider, filterIndex);
+            var decoded = _inner.Decode(input, streamDictionary, filterProvider, filterIndex);
+            if (_hideTrees && !PdfPreflight.HideKids(decoded.Span))
+                throw _limiter.Fail(PdfPreflight.ReservedNameMessage);
+            return decoded;
         }
     }
 }
