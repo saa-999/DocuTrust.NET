@@ -14,7 +14,7 @@ namespace DocuTrust.Core.Services;
 /// FileSignatures library and compares them to the expected extension.
 /// </summary>
 /// <remarks>
-/// The class holds no per-request state. Resolve it through <see cref="DocuTrust.Extensions.DocuTrustExtensions.AddDocuTrust"/>
+/// The class holds no per-request state. Resolve it through <see cref="DocuTrust.Extensions.DocuTrustExtensions.AddDocuTrust(Microsoft.Extensions.DependencyInjection.IServiceCollection)"/>
 /// or create it directly.
 /// </remarks>
 /// <example>

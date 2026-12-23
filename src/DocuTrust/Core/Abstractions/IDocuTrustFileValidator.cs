@@ -9,7 +9,7 @@ namespace DocuTrust.Core.Abstractions;
 /// </summary>
 /// <remarks>
 /// Register the default implementation, <see cref="DocuTrust.Core.Services.DocuTrustFileScanner"/>, with
-/// <see cref="DocuTrust.Extensions.DocuTrustExtensions.AddDocuTrust"/>. A file of the wrong type is not an error:
+/// <see cref="DocuTrust.Extensions.DocuTrustExtensions.AddDocuTrust(Microsoft.Extensions.DependencyInjection.IServiceCollection)"/>. A file of the wrong type is not an error:
 /// the returned <see cref="DocuTrustValidationResult.IsValid"/> is <see langword="false"/>. Invalid arguments and
 /// I/O failures surface as <see cref="DocuTrust.Exceptions.DocuTrustValidationException"/>.
 /// </remarks>

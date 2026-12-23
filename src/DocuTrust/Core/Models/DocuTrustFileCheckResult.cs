@@ -1,16 +1,16 @@
 namespace DocuTrust.Core.Models;
 
 /// <summary>
-/// The result of a content scan or a page text extraction.
+/// The result of a content scan by <see cref="DocuTrust.Core.Abstractions.IDocuTrustContentScanner"/>.
 /// </summary>
 /// <remarks>
-/// The PDF and Office content scanners that produce this type are internal in this version, so public code
-/// cannot obtain an instance from DocuTrust yet. The type stays public for compatibility.
+/// <see cref="IsClean"/> is the verdict. The other properties say why a file did not pass.
 /// </remarks>
 /// <example>
 /// <code>
-/// // Reading a result: only IsScanned together with IsClean means the content passed.
-/// bool passed = check.IsScanned &amp;&amp; check.IsClean;
+/// var scan = await scanner.ScanAsync(file);
+/// if (!scan.IsClean)
+///     return Results.BadRequest(scan.IsEncrypted ? "Remove the password and try again." : scan.Message);
 /// </code>
 /// </example>
 public class DocuTrustFileCheckResult
@@ -26,8 +26,9 @@ public class DocuTrustFileCheckResult
     public bool IsEncrypted { get; set; }
 
     /// <summary>
-    /// <see langword="true"/> when the scan ran to completion. <see langword="false"/> after a time limit, a size
-    /// limit or a parse failure.
+    /// <see langword="true"/> when the scan looked at the content and reached a verdict; a damaged file and one that
+    /// decompresses to too much are refused this way. <see langword="false"/> when there was nothing it could look at:
+    /// the file is encrypted, too large or of another type, or the time ran out.
     /// </summary>
     public bool IsScanned { get; set; }
 
@@ -37,7 +38,7 @@ public class DocuTrustFileCheckResult
     public bool EncryptionPermissions { get; set; }
 
     /// <summary>
-    /// The text extracted from the requested page or pages, or <see langword="null"/> when no text was extracted.
+    /// Reserved for text extraction. A content scan leaves it <see langword="null"/>.
     /// </summary>
     public string? Page { get; set; }
 
