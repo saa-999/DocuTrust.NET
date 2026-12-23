@@ -9,7 +9,7 @@ As a developer working on health informatics projects at SEU, I found myself rep
 After setting up the same combination of `PdfPig`, `OpenXml`, and `FileSignatures` in two separate projects, I realized this boilerplate was a productivity killer.
 
 ## The Solution
-DocuTrust.NET was built to bundle these powerful libraries into a single, cohesive, and easy-to-use package. Instead of wiring up three different libraries and learning their intricate internals, you can just call `ValidateFileAsync`.
+DocuTrust.NET was built to bundle these powerful libraries into a single, cohesive, and easy-to-use package. Instead of wiring up three different libraries and learning their intricate internals, you can just call `ValidateFileAsync` and `ScanAsync`.
 
 ## Design Decisions
 
@@ -19,7 +19,7 @@ DocuTrust.NET was built to bundle these powerful libraries into a single, cohesi
 - **FileSignatures:** A lightweight and effective way to handle magic byte validation across hundreds of file types.
 
 ### Abstraction vs. Access
-The library is designed to be "plug-and-play" with ASP.NET Core. While it provides high-level abstractions, it doesn't hide the underlying complexity if you need to perform deep scans — the internal scanners are designed with specialized security logic that handles the heavy lifting so you don't have to.
+The library is designed to be "plug-and-play" with ASP.NET Core. Two small interfaces cover the common cases: `IDocuTrustFileValidator` checks what a file is, and `IDocuTrustContentScanner` looks inside it. The parsers and the security rules behind them stay internal, so they can improve without breaking your code.
 
 ## Evolution
 What started as a set of helper classes in a private repo is now DocuTrust.NET. It has been refined through actual use in real-world scenarios before being prepared for public release.

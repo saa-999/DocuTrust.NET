@@ -1,21 +1,29 @@
-# Project Structure
-src/
-└── DocuTrust/
-    ├── Abstractions/
-    │   ├── IDocuTrustContentFile.cs
-    │   └── IDocuTrustFileValidator.cs
-    ├── Models/
-    │   ├── DocuTrustFileCheckResult.cs
-    │   └── DocuTrustValidationResult.cs
-    ├── Services/
-    │   ├── DocuTrustPdfScanner.cs
-    │   ├── DocuTrustOfficeScanner.cs
-    │   └── DocuTrustFileScanner.cs
-    ├── Extensions/
-    │   └── DocuTrustExtensions.cs
-    ├── Exceptions/
-    │   └── DocuTrustValidationException.cs
-    └── DocuTrust.csproj
-tests/
-└── DocuTrust.UnitTests/
-    └── DocuTrust.UnitTests.csproj
+# Project structure
+
+```text
+src/DocuTrust/
+├── Core/
+│   ├── Abstractions/     The public interfaces: IDocuTrustFileValidator, IDocuTrustContentScanner
+│   ├── Models/           Results and options
+│   ├── Services/         DocuTrustFileScanner checks types. DocuTrustContentScanner picks the PDF or the Office scanner.
+│   ├── Scanning/         The rules and the readers that the scanners use (internal)
+│   └── Constants/        The built-in limits
+├── Extensions/           AddDocuTrust()
+└── Exceptions/           DocuTrustValidationException
+tests/DocuTrust.UnitTests/
+├── TestSupport/          Builders that write PDF, Office and OLE files for the tests
+└── *Tests.cs             One file for each behaviour
+samples/BasicUsage/       A console app that shows the public API
+docs/                     Guides and API reference
+```
+
+## Where to look in `Core/Scanning`
+
+| Topic | Files |
+| --- | --- |
+| Links, in every format | `LinkRules` |
+| Keyword search | `KeywordSet`, `PooledChunkReader` |
+| PDF | `PdfRawScanner` (bytes), `PdfStructureWalker` and `PdfObjectStreamScanner` (objects), `PdfThreatRules`, `PdfObjectResolver`, `PdfDecodeLimiter` |
+| `.docx`, `.xlsx`, `.pptx` | `ZipPreflight`, `OfficePackageInspector`, `PackageModel`, `OfficeXmlContentScanner`, `FieldInstruction`, `SafeXml` |
+| `.doc`, `.xls`, `.ppt` and OLE objects | `CompoundFile` (reader), `CompoundFileInspector`, `LegacyWordRules`, `LegacyExcelRules`, `LegacyPowerPointRules` |
+| Limits | `ScanLimits`, `BoundedReadStream` |
