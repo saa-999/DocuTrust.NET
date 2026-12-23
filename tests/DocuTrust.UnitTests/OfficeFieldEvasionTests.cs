@@ -85,6 +85,16 @@ public class OfficeFieldEvasionTests
         Assert.Contains("hidden text", result.Message);
     }
 
+    [Fact]
+    public async Task WordPartInsideAnUnknownRootElement_IsReadAsAWordPart()
+    {
+        var notes = $"<zz:x xmlns:zz=\"urn:unknown\"><w:footnotes xmlns:w=\"{OoxmlBuilder.WordNs}\">{Field($"<w:r><w:t>{Dde}</w:t></w:r>")}</w:footnotes></zz:x>";
+
+        var result = await Scan(OoxmlBuilder.Word().Part("word/footnotes.xml", notes));
+
+        Assert.False(result.IsClean);
+    }
+
     public static TheoryData<string, string> OrdinaryFields => new()
     {
         { "edited with change tracking", Field($"<w:del {Change}><w:r><w:delInstrText xml:space=\"preserve\"> PAGE </w:delInstrText></w:r></w:del><w:ins {Change}>{Run(" NUMPAGES ")}</w:ins>") },

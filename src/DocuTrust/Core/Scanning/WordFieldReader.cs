@@ -92,8 +92,6 @@ internal sealed class WordFieldReader
     /// <summary>Handles a start tag. Returns a threat message or null.</summary>
     public string? Start(XmlReader reader)
     {
-        if (reader.Depth == 0)
-            _isWordPart = OfficeXml.IsWord(reader.NamespaceURI);
         if (_textDepth >= 0)
             return UnclearMessage; // a code is plain text: Word uses some elements inside it and skips others
 
@@ -255,14 +253,14 @@ internal sealed class WordFieldReader
 
     private bool IsOfficeElement(string xmlNamespace)
     {
-        if (!_isWordPart)
-            return true;
         if (!ReferenceEquals(xmlNamespace, _lastNamespace))
         {
             _lastNamespace = xmlNamespace;
-            _lastIsOffice = OfficeXml.IsWord(xmlNamespace) || OfficeXml.IsMath(xmlNamespace);
+            bool isWord = OfficeXml.IsWord(xmlNamespace);
+            _isWordPart |= isWord; // not decided by the root element, which could be a wrapper
+            _lastIsOffice = isWord || OfficeXml.IsMath(xmlNamespace);
         }
-        return _lastIsOffice;
+        return !_isWordPart || _lastIsOffice;
     }
 
     private string? FieldMark(string? type, Story story)
