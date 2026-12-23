@@ -90,17 +90,25 @@ internal static class ZipPreflight
             if (centralDirectoryOffset > length)
                 return Malformed;
 
-            // Walk the records exactly as ZipArchive does: until the signature no longer matches.
-            Span<byte> header = stackalloc byte[CentralHeaderSize];
+            // Walk the records exactly as ZipArchive does: until the signature no longer matches. They are read in
+            // blocks, because a file on disk may not be buffered and a directory can have 65,535 records.
             long position = centralDirectoryOffset;
-            long count = 0;
-            while (position <= length - CentralHeaderSize)
+            long blockStart = 0;
+            int blockLength = 0; // the buffer is free from here on; its first block is read below
+            for (long count = 0; position <= length - CentralHeaderSize;)
             {
                 if ((count & 0xFFF) == 0)
                     token.ThrowIfCancellationRequested();
 
-                stream.Position = position;
-                stream.ReadExactly(header);
+                if (position + CentralHeaderSize > blockStart + blockLength)
+                {
+                    blockStart = position;
+                    blockLength = (int)Math.Min(tail.Length, length - position);
+                    stream.Position = position;
+                    stream.ReadExactly(tail, 0, blockLength);
+                }
+
+                var header = tail.AsSpan((int)(position - blockStart), CentralHeaderSize);
                 if (BinaryPrimitives.ReadUInt32LittleEndian(header) != CentralHeaderSignature)
                     break;
 

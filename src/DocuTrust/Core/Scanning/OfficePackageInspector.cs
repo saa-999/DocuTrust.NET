@@ -57,6 +57,9 @@ internal sealed class OfficePackageInspector
     private static readonly KeywordSet OleIndicators = new(
         ["_VBA_PROJECT", "VBAProject", "PROJECTwm", OleNativeStream, EquationNativeStream, EncryptedPackageStream]);
 
+    /// <summary>Leading bytes that tell the formats in <see cref="Classify"/> apart.</summary>
+    private const int MagicLength = 8;
+
     private readonly ArrayPool<byte> _pool;
     private readonly OfficeScanLimits _limits;
 
@@ -223,32 +226,27 @@ internal sealed class OfficePackageInspector
     /// <summary>Classifies a part by its leading bytes (never by its name) and inspects it accordingly.</summary>
     private async Task<(string? Threat, PartContent Content)> InspectPartContentAsync(ZipArchiveEntry entry, string partName, PackageModel model, int depth, ScanBudget budget, CancellationToken token)
     {
-        var magic = new byte[8];
-        int length;
-        await using (var peek = OpenBounded(entry, budget))
-            length = await peek.ReadAtLeastAsync(magic, magic.Length, throwOnEndOfStream: false, token).ConfigureAwait(false);
+        await using var part = OpenBounded(entry, budget);
+        var start = await part.PeekAsync(MagicLength, token).ConfigureAwait(false);
 
-        var content = Classify(magic.AsSpan(0, length));
-        if (content == PartContent.Other && LooksLikeXml(partName, model, magic.AsSpan(0, length)))
+        var content = Classify(start.Span);
+        if (content == PartContent.Other && LooksLikeXml(partName, model, start.Span))
             content = PartContent.Xml;
 
-        return (content switch
+        switch (content)
         {
-            PartContent.Executable => ExecutableMessage,
-            PartContent.Rtf => RtfMessage,
-            PartContent.OleCompoundFile or PartContent.ZipArchive
-                => await InspectEmbeddedFileAsync(new EmbeddedObject(entry.Open, entry.CompressedLength, IsGuess: false), depth, budget, token).ConfigureAwait(false),
-            _ => await InspectTextOrDataAsync(entry, content == PartContent.Xml, budget, token).ConfigureAwait(false),
-        }, content);
-    }
-
-    private async Task<string?> InspectTextOrDataAsync(ZipArchiveEntry entry, bool isXml, ScanBudget budget, CancellationToken token)
-    {
-        await using var part = OpenBounded(entry, budget);
-        if (isXml && OfficeXmlContentScanner.Scan(part, token) is { } threat)
-            return threat;
+            case PartContent.Executable:
+                return (ExecutableMessage, content);
+            case PartContent.Rtf:
+                return (RtfMessage, content);
+            case PartContent.OleCompoundFile:
+            case PartContent.ZipArchive:
+                return (await InspectContainerAsync(part, content, depth, budget, token).ConfigureAwait(false), content);
+            case PartContent.Xml when OfficeXmlContentScanner.Scan(part, token) is { } threat:
+                return (threat, content);
+        }
         await DrainAsync(part, token).ConfigureAwait(false);
-        return null;
+        return (null, content);
     }
 
     private enum PartContent
@@ -264,36 +262,41 @@ internal sealed class OfficePackageInspector
     private async Task<string?> EmbeddedThreatAsync(CompoundFileVerdict verdict, int depth, ScanBudget budget, CancellationToken token)
     {
         foreach (var embedded in verdict.Embedded)
-            if (await InspectEmbeddedFileAsync(embedded, depth, budget, token).ConfigureAwait(false) is { } threat)
+            if (await InspectEmbeddedObjectAsync(embedded, depth, budget, token).ConfigureAwait(false) is { } threat)
                 return threat;
         return null;
     }
 
-    private async Task<string?> InspectEmbeddedFileAsync(EmbeddedObject embedded, int depth, ScanBudget budget, CancellationToken token)
+    private async Task<string?> InspectEmbeddedObjectAsync(EmbeddedObject embedded, int depth, ScanBudget budget, CancellationToken token)
     {
-        await using var content = OpenBounded(embedded, budget);
-        var magic = new byte[8];
-        int length;
+        await using var content = OpenBounded(embedded.Open(), embedded.StoredLength, budget);
+        ReadOnlyMemory<byte> start;
         try
         {
-            length = await content.ReadAtLeastAsync(magic, magic.Length, throwOnEndOfStream: false, token).ConfigureAwait(false);
+            start = await content.PeekAsync(MagicLength, token).ConfigureAwait(false);
         }
         catch (InvalidDataException) when (embedded.IsGuess)
         {
             return null; // not compressed data, so not an object that Office could load
         }
 
-        var kind = Classify(magic.AsSpan(0, length));
-        if (kind == PartContent.Rtf)
-            return RtfMessage;
-        if (kind is not (PartContent.OleCompoundFile or PartContent.ZipArchive))
-            return null;
+        return Classify(start.Span) switch
+        {
+            PartContent.Rtf => RtfMessage,
+            var kind and (PartContent.OleCompoundFile or PartContent.ZipArchive)
+                => await InspectContainerAsync(content, kind, depth, budget, token).ConfigureAwait(false),
+            _ => null,
+        };
+    }
+
+    /// <summary>Inspects a file inside the file: an OOXML package, a plain ZIP or an OLE compound file.</summary>
+    private async Task<string?> InspectContainerAsync(BoundedReadStream content, PartContent kind, int depth, ScanBudget budget, CancellationToken token)
+    {
         if (++depth > _limits.MaxNestedPackageDepth)
             return "Embedded packages are nested too deeply.";
 
         // Both formats need random access; the copy is bounded by the part limit and the shared budget.
         using var copy = new MemoryStream();
-        copy.Write(magic, 0, length);
         // Not Stream.CopyToAsync: its pooled buffer goes back to the shared pool uncleared.
         await PooledChunkReader.ReadAsync(
             content, _pool, overlap: 0, long.MaxValue,
@@ -460,10 +463,10 @@ internal sealed class OfficePackageInspector
         => zip.Entries.FirstOrDefault(e => string.Equals(e.FullName, name, StringComparison.OrdinalIgnoreCase));
 
     private BoundedReadStream OpenBounded(ZipArchiveEntry entry, ScanBudget budget)
-        => OpenBounded(new EmbeddedObject(entry.Open, entry.CompressedLength, IsGuess: false), budget);
+        => OpenBounded(entry.Open(), entry.CompressedLength, budget);
 
-    private BoundedReadStream OpenBounded(EmbeddedObject embedded, ScanBudget budget)
-        => new(embedded.Open(), _limits.MaxPartBytes, budget, embedded.StoredLength,
+    private BoundedReadStream OpenBounded(Stream content, long storedLength, ScanBudget budget)
+        => new(content, _limits.MaxPartBytes, budget, storedLength,
             _limits.MaxCompressionRatio, _limits.CompressionRatioThresholdBytes);
 
     private async Task DrainAsync(ZipArchiveEntry entry, ScanBudget budget, CancellationToken token)

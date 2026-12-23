@@ -32,6 +32,7 @@ internal static class OfficeXmlContentScanner
         var fields = new Stack<StringBuilder?>();        // open complex fields; null once past "separate"
         StringBuilder? capture = null;                    // text of the element being captured
         var captureKind = Capture.None;
+        var formula = new StringBuilder();                // reused: a sheet can have a formula in every cell
         long nodes = 0;
         bool ribbon = false;
 
@@ -121,7 +122,7 @@ internal static class OfficeXmlContentScanner
                         case "definedName":
                             if (!reader.IsEmptyElement && SpreadsheetNamespaces.Contains(reader.NamespaceURI))
                             {
-                                capture = new StringBuilder();
+                                capture = formula.Clear();
                                 captureKind = Capture.Formula;
                             }
                             break;
@@ -144,14 +145,14 @@ internal static class OfficeXmlContentScanner
                 case XmlNodeType.EndElement:
                     if (capture != null && reader.LocalName is "instrText" or "delInstrText" or "f" or "definedName")
                     {
-                        var text = capture.ToString();
+                        var captured = capture;
                         var kind = captureKind;
                         capture = null;
                         captureKind = Capture.None;
 
-                        if (kind == Capture.LooseInstruction && FieldInstruction.FindThreat(text) is { } looseThreat)
+                        if (kind == Capture.LooseInstruction && FieldInstruction.FindThreat(captured.ToString()) is { } looseThreat)
                             return looseThreat;
-                        if (kind == Capture.Formula && IsDdeFormula(text))
+                        if (kind == Capture.Formula && IsDdeFormula(captured))
                             return ExcelDdeMessage;
                     }
                     break;
@@ -171,17 +172,20 @@ internal static class OfficeXmlContentScanner
     /// In Excel formulas '|' only appears outside string literals and quoted sheet names in DDE references
     /// (<c>service|'topic'!item</c>).
     /// </summary>
-    internal static bool IsDdeFormula(string formula)
+    private static bool IsDdeFormula(StringBuilder formula)
     {
         bool inString = false, inSheetName = false;
-        foreach (char c in formula)
+        foreach (var chunk in formula.GetChunks())
         {
-            if (c == '"' && !inSheetName)
-                inString = !inString;
-            else if (c == '\'' && !inString)
-                inSheetName = !inSheetName;
-            else if (c == '|' && !inString && !inSheetName)
-                return true;
+            foreach (char c in chunk.Span)
+            {
+                if (c == '"' && !inSheetName)
+                    inString = !inString;
+                else if (c == '\'' && !inString)
+                    inSheetName = !inSheetName;
+                else if (c == '|' && !inString && !inSheetName)
+                    return true;
+            }
         }
         return false;
     }
