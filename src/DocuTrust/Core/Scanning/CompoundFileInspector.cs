@@ -134,9 +134,9 @@ internal static class CompoundFileInspector
     }
 
     // PowerPoint: CurrentUserAtom is an 8-byte record header, a 4-byte size, then headerToken;
-    // 0xF3D1C4DF means not encrypted, 0xE391C05F means encrypted (MS-PPT §2.3.2).
+    // 0xE391C05F means not encrypted, 0xF3D1C4DF means encrypted (MS-PPT §2.3.2).
     private static bool IsEncryptedPowerPoint(byte[]? currentUser)
-        => currentUser is { Length: >= 16 } && BinaryPrimitives.ReadUInt32LittleEndian(currentUser.AsSpan(12)) == 0xE391C05F;
+        => currentUser is { Length: >= 16 } && BinaryPrimitives.ReadUInt32LittleEndian(currentUser.AsSpan(12)) == 0xF3D1C4DF;
 
     private static uint[]? ReadFat(Stream stream, byte[] header, int sectorSize, long fileLength)
     {

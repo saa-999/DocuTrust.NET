@@ -41,7 +41,7 @@ public class OfficeEncryptionTests
     {
         var atom = Filler(40);
         BinaryPrimitives.WriteUInt32LittleEndian(atom.AsSpan(8), 0x14);
-        BinaryPrimitives.WriteUInt32LittleEndian(atom.AsSpan(12), encrypted ? 0xE391C05F : 0xF3D1C4DF);
+        BinaryPrimitives.WriteUInt32LittleEndian(atom.AsSpan(12), encrypted ? 0xF3D1C4DF : 0xE391C05F);
         return atom;
     }
 
