@@ -15,6 +15,8 @@ namespace DocuTrust.Core.Scanning;
 /// comments and strings — and ends at <c>endstream</c> or at the next object header, whichever comes first.</para>
 /// <para>Every other doubt is settled by looking at more, not less: names are matched in comments and strings too, and
 /// malformed input that confuses the tokenizer makes it miss the start of a body, not invent one.</para>
+/// <para>An object must hold exactly one value. Of "4 0 obj &lt;&lt;…&gt;&gt; &lt;&lt;…&gt;&gt; endobj" some readers use the first and
+/// PdfPig uses the last, so the checks would run on a value that the person who opens the file never sees.</para>
 /// </remarks>
 internal sealed class PdfRawScanner
 {
@@ -58,8 +60,15 @@ internal sealed class PdfRawScanner
     private int _dictionaryDepth;
     private bool _lastTokenClosedDictionary;
     private bool _wordFollowsDictionary;
-    private readonly byte[] _word = new byte[6];
+    private readonly byte[] _word = new byte[9]; // as long as the longest keyword, "startxref"
     private int _wordLength;
+    private bool _wordIsName;
+
+    // The values directly inside the current object.
+    private bool _inObject;
+    private int _values;
+    private int _numbers; // how many of the last ones are numbers: "12 0 R" is one value, not three
+    private int _arrayDepth;
 
     // "/F" in a stream's own dictionary means the data is in another file (ISO 32000-1 §7.3.8.2, table 5).
     private bool _fileKey;
@@ -127,6 +136,7 @@ internal sealed class PdfRawScanner
         if (_nameState != NameState.None)
             EndName();
         _nameState = NameState.None;
+        EndObject();
     }
 
     /// <summary>
@@ -265,26 +275,37 @@ internal sealed class PdfRawScanner
         if (IsRegular(b))
         {
             if (_wordLength == 0)
+            {
                 StartToken(isFileValue: b is >= (byte)'0' and <= (byte)'9'); // "/F 12 0 R"
+                _wordIsName = false;
+            }
             if (_wordLength < _word.Length)
                 _word[_wordLength] = b;
             _wordLength++;
             return;
         }
 
-        int wordLength = _wordLength;
-        _wordLength = 0;
-        if (wordLength == 6 && _word.AsSpan().SequenceEqual("stream"u8))
+        if (_wordLength > 0)
         {
-            if (_wordFollowsDictionary && IsWhiteSpace(b) && !_insideObjectStream)
+            var word = _word.AsSpan(0, Math.Min(_wordLength, _word.Length));
+            bool isKeyword = !_wordIsName && _wordLength <= _word.Length;
+            _wordLength = 0;
+            if (isKeyword && word.SequenceEqual("stream"u8) && _wordFollowsDictionary && IsWhiteSpace(b) && !_insideObjectStream)
             {
+                EndObject();
                 EnterStreamBody();
                 return;
             }
-        }
-        else if (wordLength == 3 && _word.AsSpan(0, 3).SequenceEqual("obj"u8))
-        {
-            StartObject();
+            if (isKeyword && word.SequenceEqual("obj"u8))
+            {
+                _values -= Math.Min(_numbers, 2); // "5 0 obj" after an object without "endobj"
+                EndObject();
+                StartObject(isOpen: true);
+            }
+            else if (_inObject && !_wordIsName)
+            {
+                CountWord(word);
+            }
         }
 
         switch (b)
@@ -294,6 +315,7 @@ internal sealed class PdfRawScanner
                 break;
             case (byte)'(':
                 StartToken(isFileValue: true);
+                CountValue();
                 _lexeme = Lexeme.String;
                 _parentheses = 1;
                 break;
@@ -304,7 +326,21 @@ internal sealed class PdfRawScanner
                 if (!IsWhiteSpace(b))
                     StartToken(isFileValue: false);
                 if (b == '/')
-                    _wordLength = _word.Length + 1; // a name is a token, but never a keyword
+                {
+                    CountValue();
+                    _wordLength = 1;
+                    _wordIsName = true; // a name is a token, but never a keyword
+                }
+                else if (b == '[')
+                {
+                    CountValue();
+                    if (_dictionaryDepth == 0)
+                        _arrayDepth++;
+                }
+                else if (b == ']' && _dictionaryDepth == 0 && _arrayDepth > 0)
+                {
+                    _arrayDepth--;
+                }
                 break;
         }
     }
@@ -317,6 +353,7 @@ internal sealed class PdfRawScanner
         if (angle == '<')
         {
             StartToken(isFileValue: true);
+            CountValue();
             if (b == '<')
                 _dictionaryDepth++;
             else if (b != '>')
@@ -344,13 +381,54 @@ internal sealed class PdfRawScanner
         _lastTokenClosedDictionary = false;
     }
 
-    private void StartObject()
+    private void StartObject(bool isOpen)
     {
         _dictionaryDepth = 0;
         _externalData = false;
         _fileKey = false;
         _lastTokenClosedDictionary = false;
+        _inObject = isOpen;
+        _values = 0;
+        _numbers = 0;
+        _arrayDepth = 0;
     }
+
+    /// <summary>Counts a value that begins here, unless it is inside a dictionary or an array.</summary>
+    private void CountValue()
+    {
+        _numbers = 0;
+        if (_dictionaryDepth == 0 && _arrayDepth == 0)
+            _values++;
+    }
+
+    private void CountWord(ReadOnlySpan<byte> word)
+    {
+        if (word.SequenceEqual("endobj"u8) || word.SequenceEqual("xref"u8) || word.SequenceEqual("trailer"u8) || word.SequenceEqual("startxref"u8))
+        {
+            EndObject();
+        }
+        else if (_dictionaryDepth == 0 && _arrayDepth == 0)
+        {
+            if (_numbers >= 2 && word.SequenceEqual("R"u8))
+            {
+                _values--;
+                _numbers = 0;
+                return;
+            }
+            _values++;
+            _numbers = word.IndexOfAnyExcept("0123456789"u8) < 0 ? _numbers + 1 : 0;
+        }
+    }
+
+    /// <summary>Judges the values of the object that ends here.</summary>
+    private void EndObject()
+    {
+        if (_inObject && (_values > 1 || _dictionaryDepth > 0 || _arrayDepth > 0))
+            Threat ??= AmbiguousObjectMessage;
+        _inObject = false;
+    }
+
+    internal const string AmbiguousObjectMessage = "PDF object that programs can read in different ways detected.";
 
     // ----- stream bodies -----
 
@@ -360,10 +438,11 @@ internal sealed class PdfRawScanner
             Threat ??= "Stream data stored in an external file (/F) detected.";
         _inStreamBody = true;
         _carried = 0;
-        StartObject();
+        StartObject(isOpen: false);
     }
 
-    private void LeaveStreamBody()
+    /// <param name="last">The last byte of the end marker, which tells "endstream" from the header of the next object.</param>
+    private void LeaveStreamBody(byte last)
     {
         _inStreamBody = false;
         _lastFourBytes = 0;
@@ -371,7 +450,7 @@ internal sealed class PdfRawScanner
         _lexeme = Lexeme.Normal;
         _pendingAngle = 0;
         _wordLength = 0;
-        StartObject();
+        StartObject(isOpen: last == 'j');
     }
 
     /// <summary>Skips to the end of the body with vectorised searches and returns what follows it.</summary>
@@ -387,7 +466,7 @@ internal sealed class PdfRawScanner
             int seamEnd = FindBodyEnd(seam[..(_carried + head)]);
             if (seamEnd >= _carried)
             {
-                LeaveStreamBody();
+                LeaveStreamBody(seam[seamEnd - 1]);
                 return data[(seamEnd - _carried)..];
             }
         }
@@ -395,7 +474,7 @@ internal sealed class PdfRawScanner
         int end = FindBodyEnd(data);
         if (end >= 0)
         {
-            LeaveStreamBody();
+            LeaveStreamBody(data[end - 1]);
             return data[end..];
         }
 

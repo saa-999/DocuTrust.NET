@@ -21,7 +21,8 @@ internal sealed class PdfObjectResolver
 
     /// <summary>
     /// Follows references until it reaches a value. Returns null for a missing object, which the specification
-    /// defines as the null object. Any other failure to read an object propagates, so the scan fails closed.
+    /// defines as the null object. Any other failure to read an object propagates, so the scan fails closed. So does an
+    /// object that holds a word instead of a value, because other programs may find a value behind it.
     /// </summary>
     public IToken? Resolve(IToken? token)
     {
@@ -40,6 +41,8 @@ internal sealed class PdfObjectResolver
                 return null;
             }
         }
+        if (token is OperatorToken)
+            throw new InvalidDataException("A PDF object holds something that is not a value.");
         return token is NullToken ? null : token;
     }
 
