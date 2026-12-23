@@ -139,6 +139,7 @@ internal sealed class OfficePackageInspector
                 return Threat("Package contains two parts with the same name.");
         }
         var importedParts = new List<string>();
+        var styles = new WordHiddenStyles();
 
         var contentTypesEntry = Find(zip, ContentTypesEntry);
         var rootRelsEntry = Find(zip, RootRelationshipsEntry);
@@ -195,12 +196,14 @@ internal sealed class OfficePackageInspector
             }
             else
             {
-                (partThreat, parts[partName]) = await InspectPartContentAsync(entry, partName, model, depth, budget, token).ConfigureAwait(false);
+                (partThreat, parts[partName]) = await InspectPartContentAsync(entry, partName, model, styles, depth, budget, token).ConfigureAwait(false);
             }
 
             if (partThreat != null)
                 return Threat(partThreat);
         }
+        if (styles.FindThreat() is { } styleThreat)
+            return Threat(styleThreat);
 
         // A nested Office package was inspected like the outer one. Nothing here understands the other formats Word
         // imports, and a target that cannot be found was not inspected at all: both are refused.
@@ -224,7 +227,7 @@ internal sealed class OfficePackageInspector
     }
 
     /// <summary>Classifies a part by its leading bytes (never by its name) and inspects it accordingly.</summary>
-    private async Task<(string? Threat, PartContent Content)> InspectPartContentAsync(ZipArchiveEntry entry, string partName, PackageModel model, int depth, ScanBudget budget, CancellationToken token)
+    private async Task<(string? Threat, PartContent Content)> InspectPartContentAsync(ZipArchiveEntry entry, string partName, PackageModel model, WordHiddenStyles styles, int depth, ScanBudget budget, CancellationToken token)
     {
         await using var part = OpenBounded(entry, budget);
         var start = await part.PeekAsync(MagicLength, token).ConfigureAwait(false);
@@ -242,7 +245,7 @@ internal sealed class OfficePackageInspector
             case PartContent.OleCompoundFile:
             case PartContent.ZipArchive:
                 return (await InspectContainerAsync(part, content, depth, budget, token).ConfigureAwait(false), content);
-            case PartContent.Xml when OfficeXmlContentScanner.Scan(part, token) is { } threat:
+            case PartContent.Xml when OfficeXmlContentScanner.Scan(part, styles, token) is { } threat:
                 return (threat, content);
         }
         await DrainAsync(part, token).ConfigureAwait(false);
@@ -468,12 +471,6 @@ internal sealed class OfficePackageInspector
     private BoundedReadStream OpenBounded(Stream content, long storedLength, ScanBudget budget)
         => new(content, _limits.MaxPartBytes, budget, storedLength,
             _limits.MaxCompressionRatio, _limits.CompressionRatioThresholdBytes);
-
-    private async Task DrainAsync(ZipArchiveEntry entry, ScanBudget budget, CancellationToken token)
-    {
-        await using var part = OpenBounded(entry, budget);
-        await DrainAsync(part, token).ConfigureAwait(false);
-    }
 
     /// <summary>Reads the rest of a part so every decompressed byte is counted against the limits.</summary>
     private Task DrainAsync(Stream part, CancellationToken token)

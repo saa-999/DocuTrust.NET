@@ -11,8 +11,7 @@ namespace DocuTrust.Core.Scanning;
 /// </summary>
 internal static class OfficeXmlContentScanner
 {
-    private const int MaxFieldNesting = 32;
-    private const int MaxCapturedChars = 64 * 1024;
+    private const int MaxFormulaLength = 64 * 1024;
 
     private const string ExcelDdeMessage = "Excel DDE link or DDE formula detected.";
     private const string ExcelOleLinkMessage = "Excel external OLE link detected.";
@@ -25,14 +24,17 @@ internal static class OfficeXmlContentScanner
         "http://purl.oclc.org/ooxml/spreadsheetml/main",
     };
 
-    public static string? Scan(Stream stream, CancellationToken token)
+    /// <param name="stream">The part.</param>
+    /// <param name="styles">Shared by all parts of the package, because Word's styles are in a part of their own.</param>
+    /// <param name="token">Stops the scan.</param>
+    /// <returns>A threat message or null.</returns>
+    public static string? Scan(Stream stream, WordHiddenStyles styles, CancellationToken token)
     {
         using var reader = SafeXml.Create(stream);
 
-        var fields = new Stack<StringBuilder?>();        // open complex fields; null once past "separate"
-        StringBuilder? capture = null;                    // text of the element being captured
-        var captureKind = Capture.None;
-        var formula = new StringBuilder();                // reused: a sheet can have a formula in every cell
+        var fields = new WordFieldReader(styles);
+        var formula = new StringBuilder(); // reused: a sheet can have a formula in every cell
+        bool inFormula = false;
         long nodes = 0;
         bool ribbon = false;
 
@@ -45,6 +47,9 @@ internal static class OfficeXmlContentScanner
             {
                 case XmlNodeType.Element:
                 {
+                    if (fields.Start(reader) is { } startThreat)
+                        return startThreat;
+
                     var name = reader.LocalName;
                     ribbon |= reader.Depth == 0 && name == "customUI";
                     if (ribbon && CallsMacro(reader))
@@ -52,41 +57,6 @@ internal static class OfficeXmlContentScanner
 
                     switch (name)
                     {
-                        case "fldSimple":
-                            if (FieldInstruction.FindThreat(GetAttribute(reader, "instr")) is { } simpleThreat)
-                                return simpleThreat;
-                            break;
-
-                        case "fldChar":
-                            var type = GetAttribute(reader, "fldCharType");
-                            if (string.Equals(type, "begin", StringComparison.OrdinalIgnoreCase))
-                            {
-                                if (fields.Count >= MaxFieldNesting)
-                                    return "Field codes are nested too deeply.";
-                                if (fields.Count > 0)
-                                    fields.Peek()?.Append(FieldInstruction.NestedFieldMarker);
-                                fields.Push(new StringBuilder());
-                            }
-                            else if (fields.Count > 0 && (string.Equals(type, "separate", StringComparison.OrdinalIgnoreCase)
-                                                          || string.Equals(type, "end", StringComparison.OrdinalIgnoreCase)))
-                            {
-                                var instruction = fields.Pop();
-                                if (instruction != null && FieldInstruction.FindThreat(instruction.ToString()) is { } fieldThreat)
-                                    return fieldThreat;
-                                if (string.Equals(type, "separate", StringComparison.OrdinalIgnoreCase))
-                                    fields.Push(null); // result region until "end"
-                            }
-                            break;
-
-                        case "instrText":
-                        case "delInstrText":
-                            if (!reader.IsEmptyElement)
-                            {
-                                capture = fields.Count > 0 && fields.Peek() != null ? fields.Peek() : new StringBuilder();
-                                captureKind = fields.Count > 0 && fields.Peek() != null ? Capture.FieldInstruction : Capture.LooseInstruction;
-                            }
-                            break;
-
                         case "ddeLink":
                             return ExcelDdeMessage;
 
@@ -97,24 +67,24 @@ internal static class OfficeXmlContentScanner
                         case "hlinkHover":
                         case "hlinkMouseOver":
                         case "cNvPr":
-                            if (GetAttribute(reader, "action") is { } action
+                            if (OfficeXml.GetAttribute(reader, "action") is { } action
                                 && (action.StartsWith("ppaction://program", StringComparison.OrdinalIgnoreCase)
                                     || action.StartsWith("ppaction://macro", StringComparison.OrdinalIgnoreCase)))
                                 return "PowerPoint run-program/macro action (ppaction) detected.";
                             break;
 
                         case "connection" when SpreadsheetNamespaces.Contains(reader.NamespaceURI):
-                            if (IsOn(reader, "refreshOnLoad") || IsOn(reader, "interval"))
+                            if (OfficeXml.IsOn(OfficeXml.GetAttribute(reader, "refreshOnLoad")) || OfficeXml.IsOn(OfficeXml.GetAttribute(reader, "interval")))
                                 return AutoRefreshMessage;
                             break;
 
                         case "queryTable" when SpreadsheetNamespaces.Contains(reader.NamespaceURI):
-                            if (IsOn(reader, "refreshOnLoad"))
+                            if (OfficeXml.IsOn(OfficeXml.GetAttribute(reader, "refreshOnLoad")))
                                 return AutoRefreshMessage;
                             break;
 
                         case "webPr":
-                            if (GetAttribute(reader, "url") is { } url && LinkRules.Classify(url) != LinkThreat.None)
+                            if (OfficeXml.GetAttribute(reader, "url") is { } url && LinkRules.Classify(url) != LinkThreat.None)
                                 return "Web data connection with a network path or suspicious scheme detected.";
                             break;
 
@@ -122,8 +92,8 @@ internal static class OfficeXmlContentScanner
                         case "definedName":
                             if (!reader.IsEmptyElement && SpreadsheetNamespaces.Contains(reader.NamespaceURI))
                             {
-                                capture = formula.Clear();
-                                captureKind = Capture.Formula;
+                                formula.Clear();
+                                inFormula = true;
                             }
                             break;
                     }
@@ -134,38 +104,31 @@ internal static class OfficeXmlContentScanner
                 case XmlNodeType.CDATA:
                 case XmlNodeType.Whitespace:
                 case XmlNodeType.SignificantWhitespace:
-                    if (capture != null)
+                    if (inFormula)
                     {
-                        capture.Append(reader.Value);
-                        if (capture.Length > MaxCapturedChars)
+                        formula.Append(reader.Value);
+                        if (formula.Length > MaxFormulaLength)
                             return "Field code or formula exceeds the inspection size limit.";
+                    }
+                    else if (fields.ReadsText && fields.Text(reader.Value) is { } textThreat)
+                    {
+                        return textThreat;
                     }
                     break;
 
                 case XmlNodeType.EndElement:
-                    if (capture != null && reader.LocalName is "instrText" or "delInstrText" or "f" or "definedName")
+                    if (fields.End(reader) is { } endThreat)
+                        return endThreat;
+                    if (inFormula && reader.LocalName is "f" or "definedName")
                     {
-                        var captured = capture;
-                        var kind = captureKind;
-                        capture = null;
-                        captureKind = Capture.None;
-
-                        if (kind == Capture.LooseInstruction && FieldInstruction.FindThreat(captured.ToString()) is { } looseThreat)
-                            return looseThreat;
-                        if (kind == Capture.Formula && IsDdeFormula(captured))
+                        inFormula = false;
+                        if (IsDdeFormula(formula))
                             return ExcelDdeMessage;
                     }
                     break;
             }
         }
-
-        // Fields left open at the end of the part are still evaluated.
-        foreach (var open in fields)
-        {
-            if (open != null && FieldInstruction.FindThreat(open.ToString()) is { } openThreat)
-                return openThreat;
-        }
-        return null;
+        return fields.Complete();
     }
 
     /// <summary>
@@ -190,10 +153,6 @@ internal static class OfficeXmlContentScanner
         return false;
     }
 
-    /// <summary>True when an xsd:boolean or a number is present and not zero; unknown spellings count as on.</summary>
-    private static bool IsOn(XmlReader reader, string localName)
-        => GetAttribute(reader, localName)?.Trim() is { } value && value is not ("" or "0" or "false");
-
     /// <summary>
     /// Ribbon callbacks (<c>onLoad</c>, <c>onAction</c>, <c>getVisible</c>, <c>loadImage</c>) name a macro to run, which
     /// may live in another file: <c>onLoad="\\host\x.dotm!Run"</c>. A document without macros has no use for them.
@@ -214,31 +173,5 @@ internal static class OfficeXmlContentScanner
         }
         reader.MoveToElement();
         return found;
-    }
-
-    private static string? GetAttribute(XmlReader reader, string localName)
-    {
-        if (!reader.HasAttributes)
-            return null;
-
-        string? value = null;
-        while (reader.MoveToNextAttribute())
-        {
-            if (reader.LocalName == localName)
-            {
-                value = reader.Value;
-                break;
-            }
-        }
-        reader.MoveToElement();
-        return value;
-    }
-
-    private enum Capture
-    {
-        None,
-        FieldInstruction,
-        LooseInstruction,
-        Formula,
     }
 }

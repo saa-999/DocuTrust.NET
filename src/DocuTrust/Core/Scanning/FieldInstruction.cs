@@ -16,8 +16,8 @@ internal static class FieldInstruction
     private const string DynamicTypeMessage = "Field code whose type is computed by a nested field (obfuscation) detected.";
     private const string DynamicTargetMessage = "Field code whose link target is computed by a nested field detected.";
     private const string TargetMessage = "Field code that opens a network path, a script or remote content detected.";
+    private const string CutOffMessage = "Field code that is too long to inspect detected.";
 
-    private const string WhiteSpace = " \t\r\n\u00A0";
     private const string Quotes = "\"\u201C\u201D"; // Word accepts typographic quotes as well
 
     /// <summary>How one kind of field names its target.</summary>
@@ -50,36 +50,54 @@ internal static class FieldInstruction
         ["LINK"] = new(2, "f", LinkRules.IsRemote), // LINK progId "file" "place in file"
     };
 
-    public static string? FindThreat(string? instruction)
-    {
-        if (string.IsNullOrEmpty(instruction))
-            return null;
+    /// <summary>
+    /// True for what separates words in an instruction. Word takes tabs, line and paragraph marks and the ideographic
+    /// space for a space, so a list of only the usual ones would read "DDEAUTO⇥cmd" as an unknown field.
+    /// </summary>
+    internal static bool IsBlank(char c) => c != NestedFieldMarker && (char.IsWhiteSpace(c) || char.IsControl(c));
 
-        var text = instruction.AsSpan().TrimStart(WhiteSpace + Quotes + "'");
+    /// <summary>True for what Word skips in front of the field name.</summary>
+    internal static bool IsPadding(char c) => IsBlank(c) || c == '\'' || IsQuote(c);
+
+    private static bool IsQuote(char c) => Quotes.Contains(c);
+
+    /// <param name="instruction">The text between the field marks.</param>
+    /// <param name="isCutOff">
+    /// True when there is more text than was read. A field whose target was not reached is then refused.
+    /// </param>
+    /// <returns>A threat message or null.</returns>
+    public static string? FindThreat(string? instruction, bool isCutOff = false)
+    {
+        var text = instruction.AsSpan();
+        while (!text.IsEmpty && IsPadding(text[0]))
+            text = text[1..];
         if (text.IsEmpty)
-            return null;
+            return isCutOff ? CutOffMessage : null;
         if (text[0] == NestedFieldMarker)
             return DynamicTypeMessage;
 
-        // Word field names are not case-sensitive.
-        int end = text.IndexOfAny(WhiteSpace + Quotes + "\\");
-        var type = (end < 0 ? text : text[..end]).ToString();
+        // The name ends where the letters end. Word field names are not case-sensitive.
+        int end = 0;
+        while (end < text.Length && (char.IsLetterOrDigit(text[end]) || text[end] == '_'))
+            end++;
+        var type = text[..end].ToString();
         if (type.Equals("DDE", StringComparison.OrdinalIgnoreCase) || type.Equals("DDEAUTO", StringComparison.OrdinalIgnoreCase))
             return DdeMessage;
         if (type.Equals("DATABASE", StringComparison.OrdinalIgnoreCase))
             return DatabaseMessage;
-        return end >= 0 && LinkFields.TryGetValue(type, out var rule) ? TargetThreat(text[end..], rule) : null;
+        return LinkFields.TryGetValue(type, out var rule) ? TargetThreat(text[end..], rule, isCutOff) : null;
     }
 
-    private static string? TargetThreat(ReadOnlySpan<char> text, Rule rule)
+    private static string? TargetThreat(ReadOnlySpan<char> text, Rule rule, bool isCutOff)
     {
         int argumentsLeft = rule.Arguments;
         char valueOf = '\0'; // the switch whose value comes next
         while (true)
         {
-            text = text.TrimStart(WhiteSpace);
+            while (!text.IsEmpty && IsBlank(text[0]))
+                text = text[1..];
             if (text.IsEmpty)
-                return null;
+                return isCutOff && (argumentsLeft > 0 || IsTargetSwitch(rule, valueOf)) ? CutOffMessage : null;
 
             // A switch is one backslash and a letter or symbol; "\\\\host" is a path.
             if (text[0] == '\\' && !text.StartsWith(@"\\"))
@@ -94,12 +112,15 @@ internal static class FieldInstruction
             if (token.Length == 0)
                 continue; // an empty "" does not use up the argument that holds the target
 
+            // No part of a link field has a use for a network file, whatever Word takes that part for.
+            if (LinkRules.IsNetworkFile(token))
+                return TargetMessage;
+
             if (valueOf != '\0')
             {
-                bool isTarget = rule.TargetSwitches.Contains(valueOf);
-                valueOf = '\0';
-                if (isTarget ? rule.IsThreat(token) : LinkRules.IsNetworkFile(token))
+                if (IsTargetSwitch(rule, valueOf) && rule.IsThreat(token))
                     return TargetMessage;
+                valueOf = '\0';
             }
             else if (argumentsLeft > 0)
             {
@@ -113,18 +134,20 @@ internal static class FieldInstruction
         }
     }
 
+    private static bool IsTargetSwitch(Rule rule, char name) => name != '\0' && rule.TargetSwitches.Contains(name);
+
     /// <summary>Reads one word or quoted text, without its quotes and with doubled backslashes undone.</summary>
     private static string ReadToken(ref ReadOnlySpan<char> text)
     {
-        bool quoted = Quotes.Contains(text[0]);
+        bool quoted = IsQuote(text[0]);
         int i = quoted ? 1 : 0;
         var token = new StringBuilder();
         for (; i < text.Length; i++)
         {
             char c = text[i];
-            if (quoted ? Quotes.Contains(c) : WhiteSpace.Contains(c) || Quotes.Contains(c))
+            if (IsQuote(c) || (!quoted && IsBlank(c)))
                 break;
-            if (c == '\\' && i + 1 < text.Length && (text[i + 1] == '\\' || Quotes.Contains(text[i + 1])))
+            if (c == '\\' && i + 1 < text.Length && (text[i + 1] == '\\' || IsQuote(text[i + 1])))
                 i++;
             token.Append(text[i]);
         }

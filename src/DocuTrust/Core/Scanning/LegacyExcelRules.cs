@@ -121,12 +121,14 @@ internal static class LegacyExcelRules
     }
 
     /// <summary>
-    /// An encoded path starts with 0x01, and "0x01 0x01 @" stands for "\\". A path that is not encoded but contains
-    /// the separator 0x03 is "program 0x03 topic": a DDE or OLE link (MS-XLS §2.5.277).
+    /// An encoded path starts with 0x01, and "0x01 0x01 @" stands for "\\". After "0x01 0x05" and a length comes a path
+    /// that is not encoded any further. A path that is not encoded but contains the separator 0x03 is
+    /// "program 0x03 topic": a DDE or OLE link (MS-XLS §2.5.277).
     /// </summary>
     private static string? LinkThreat(string path)
     {
-        if (path.StartsWith("\u0001\u0001@", StringComparison.Ordinal) || LinkRules.IsNetworkFile(path))
+        bool isPlain = path.Length > 3 && path.StartsWith("\u0001\u0005", StringComparison.Ordinal);
+        if (path.StartsWith("\u0001\u0001@", StringComparison.Ordinal) || LinkRules.IsNetworkFile(isPlain ? path[3..] : path))
             return "Excel link to a network path (NTLM credential-leak risk) detected.";
         return path.Length > 0 && path[0] > '\u0003' && path.Contains('\u0003')
             ? "Excel DDE or OLE link detected."

@@ -26,6 +26,7 @@ internal sealed class CompoundFile
     private const int HeaderFatSectors = 109;
     private const int DirectoryEntrySize = 128;
     private const int MiniSectorShift = 6;
+    private const int MiniStreamCutoff = 4096;
 
     // Object types of a directory entry (MS-CFB §2.6.1).
     private const byte UnusedType = 0;
@@ -41,7 +42,6 @@ internal sealed class CompoundFile
     private readonly int _sectorShift;
     private readonly uint[] _fat;
     private readonly List<CompoundFileEntry> _entries = new();
-    private readonly long _miniCutoff;
     private readonly uint _firstMiniFatSector;
     private uint[]? _miniFat;
     private uint[]? _miniStreamSectors;
@@ -60,9 +60,13 @@ internal sealed class CompoundFile
         ReadAt(0, header);
 
         _sectorShift = BinaryPrimitives.ReadUInt16LittleEndian(header[30..]);
-        if (_sectorShift is not (9 or 12) || BinaryPrimitives.ReadUInt16LittleEndian(header[32..]) != MiniSectorShift)
+        // The format allows one value for each of these. A reader that trusts another value and one that ignores it
+        // would take the same stream from different places.
+        ushort version = BinaryPrimitives.ReadUInt16LittleEndian(header[26..]);
+        if ((version, _sectorShift) is not ((3, 9) or (4, 12))
+            || BinaryPrimitives.ReadUInt16LittleEndian(header[32..]) != MiniSectorShift
+            || BinaryPrimitives.ReadUInt32LittleEndian(header[56..]) != MiniStreamCutoff)
             throw Damaged();
-        _miniCutoff = BinaryPrimitives.ReadUInt32LittleEndian(header[56..]);
         _firstMiniFatSector = BinaryPrimitives.ReadUInt32LittleEndian(header[60..]);
 
         _fat = ReadFat(header, token);
@@ -85,7 +89,7 @@ internal sealed class CompoundFile
         if (entry.Size == 0)
             return new CompoundFileStream(this, [], 0, 0, 0);
 
-        bool mini = entry.Size < _miniCutoff;
+        bool mini = entry.Size < MiniStreamCutoff;
         if (mini)
             LoadMiniStream();
         int shift = mini ? MiniSectorShift : _sectorShift;
@@ -101,7 +105,7 @@ internal sealed class CompoundFile
         int count = (int)Math.Min(entry.Size, Math.Min(destination.Length, 1 << MiniSectorShift));
         if (count == 0)
             return 0;
-        bool mini = entry.Size < _miniCutoff;
+        bool mini = entry.Size < MiniStreamCutoff;
         if (mini)
             LoadMiniStream();
         ReadSector(entry.StartSector, mini ? MiniSectorShift : _sectorShift, 0, destination[..count]);
