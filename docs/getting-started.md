@@ -1,59 +1,76 @@
-# Getting Started with DocuTrust.NET
+# Getting started with DocuTrust.NET
 
-## Prerequisites
+This page takes you from an empty project to an upload endpoint that checks what it receives.
 
-- .NET 8.0 SDK or later
-- Visual Studio 2022 or VS Code
+## What you need
 
-## Installation
+- The .NET 10 SDK, or the .NET 8 SDK for an app that still targets .NET 8
+- An ASP.NET Core project, for example from `dotnet new webapi --use-controllers`
+
+## 1. Install the package
 
 ```bash
-NONE
+dotnet add package DocuTrust.NET
 ```
 
-*(Note: During this early release phase, please reference the project directly or copy the source into your solution.)*
+## 2. Register the services
 
-## Your First Validation
-
-Here's how to quickly validate an uploaded file in an ASP.NET Core Controller:
-
-```csharp
-using Microsoft.AspNetCore.Mvc;
-using DocuTrust.Core.Abstractions;
-
-[ApiController]
-[Route("api/[controller]")]
-public class UploadController : ControllerBase
-{
-    private readonly IDocuTrustFileValidator _validator;
-
-    public UploadController(IDocuTrustFileValidator validator)
-    {
-        _validator = validator;
-    }
-
-    [HttpPost]
-    public async Task<IActionResult> Upload(IFormFile file)
-    {
-        // This checks both the extension AND the magic bytes
-        var result = await _validator.ValidateFileAsync(file, ".pdf");
-
-        if (!result.IsValid)
-        {
-            return BadRequest(result.Message);
-        }
-
-        return Ok("File is valid!");
-    }
-}
-```
-
-## Registering Services
-
-In your `Program.cs`, simply add:
+In `Program.cs`:
 
 ```csharp
 using DocuTrust.Extensions;
 
 builder.Services.AddDocuTrust();
 ```
+
+This registers two services:
+
+| Service | What it answers |
+| --- | --- |
+| `IDocuTrustFileValidator` | Is the file of the type I expect? |
+| `IDocuTrustContentScanner` | Does the file do something by itself when someone opens it? |
+
+## 3. Check an upload
+
+Check the type first. It is quick, and it stops most wrong files before the scanner opens them.
+
+```csharp
+using DocuTrust.Core.Abstractions;
+using Microsoft.AspNetCore.Mvc;
+
+[ApiController]
+[Route("api/[controller]")]
+public class UploadController(IDocuTrustFileValidator validator, IDocuTrustContentScanner scanner) : ControllerBase
+{
+    [HttpPost]
+    public async Task<IActionResult> Upload(IFormFile file, CancellationToken token)
+    {
+        var type = await validator.ValidateFileAsync(file, ".pdf", token);
+        if (!type.IsValid)
+            return BadRequest(type.Message);
+
+        var scan = await scanner.ScanAsync(file, token);
+        if (!scan.IsClean)
+            return BadRequest(scan.IsEncrypted ? "Remove the password and try again." : scan.Message);
+
+        return Ok("The file passed both checks.");
+    }
+}
+```
+
+## 4. Try it
+
+Start the app. Send it a real PDF, then the same PDF under a wrong name. Use the address that the app prints when it starts:
+
+```bash
+curl -F "file=@report.pdf" http://localhost:5000/api/upload
+curl -F "file=@report.pdf;filename=report.exe" http://localhost:5000/api/upload
+```
+
+The first request passes. The second one is refused, because the name does not say PDF.
+
+## Next
+
+- [Usage guide](usage-guide.md): how to store uploads, choose limits and explain a refusal
+- [API reference](api-reference.md): every public type and member
+- [samples/BasicUsage](../samples/BasicUsage): a console app you can run without a web server

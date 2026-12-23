@@ -1,273 +1,198 @@
-using System.Buffers.Binary;
-using System.Text;
+using System.Buffers;
+using System.IO.Compression;
 
 namespace DocuTrust.Core.Scanning;
 
+internal enum CompoundFileStatus
+{
+    /// <summary>The structure could not be followed, so nothing can be said about the content.</summary>
+    Unreadable,
+
+    Encrypted,
+
+    /// <summary>The rules ran on the whole structure; <see cref="CompoundFileVerdict.Threat"/> has their result.</summary>
+    Inspected,
+}
+
+/// <summary>A file stored inside a compound file, still to be inspected by the caller.</summary>
+/// <param name="Open">Opens the content, decompressed.</param>
+/// <param name="StoredLength">Its size inside the compound file, for the compression-ratio limit.</param>
+/// <param name="IsGuess">True when it was found by its signature alone and may turn out to be something else.</param>
+internal readonly record struct EmbeddedObject(Func<Stream> Open, long StoredLength, bool IsGuess);
+
+/// <summary>Outcome of <see cref="CompoundFileInspector"/>.</summary>
+internal readonly record struct CompoundFileVerdict(CompoundFileStatus Status, string? Threat, IReadOnlyList<EmbeddedObject> Embedded)
+{
+    public static CompoundFileVerdict Unreadable => new(CompoundFileStatus.Unreadable, null, []);
+    public static CompoundFileVerdict Encrypted => new(CompoundFileStatus.Encrypted, null, []);
+    public static CompoundFileVerdict Refused(string threat) => new(CompoundFileStatus.Inspected, threat, []);
+}
+
 /// <summary>
-/// Minimal, bounded reader for the Compound File Binary (CFB/OLE) format, used only to tell whether a legacy
-/// Office document is encrypted. Every sector and directory chain is followed with a visited set and a hard
-/// iteration cap, so a crafted file with a cycle cannot loop (the OpenMcdf CVE class). Any structural oddity
-/// makes the inspection return <see cref="CompoundFileVerdict.Unreadable"/> and the caller falls back to the
-/// raw heuristic scan — it never reports a verdict it could not establish.
+/// Finds active content in legacy Office files and OLE objects by their structure: which storages and streams exist,
+/// what class an object belongs to, and what the Word, Excel and PowerPoint streams say about macros and links.
+/// Text searches miss content that is compressed or named differently; these rules look where Office looks.
 /// </summary>
 internal static class CompoundFileInspector
 {
-    private const uint EndOfChain = 0xFFFFFFFE;
-    private const uint FreeSector = 0xFFFFFFFF;
-    private const int DirectoryEntrySize = 128;
-    private const int MaxSectors = 1 << 20;        // caps a ~4 GB file at 4 KB sectors; well beyond our size limits
-    private const int MaxDirectoryEntries = 1 << 16;
+    private const string VbaMessage = "VBA macros detected in an OLE compound file.";
+    private const string ActiveXMessage = "ActiveX control detected in an OLE compound file.";
+    private const string PackageMessage = "OLE Package object (file carrier) detected in an OLE compound file.";
+    private const string EquationMessage = "Equation Editor object detected in an OLE compound file.";
+    private const string LinkMessage = "Linked OLE object (loads another file) detected.";
+    private const string ClassMessage = "OLE object of a class that is known to be abused detected.";
 
-    public static CompoundFileVerdict Inspect(Stream stream)
+    private static readonly HashSet<string> DocumentStreams = new(StringComparer.OrdinalIgnoreCase)
     {
-        if (!stream.CanSeek)
-            return CompoundFileVerdict.Unreadable;
+        "WordDocument", "Workbook", "Book", "PowerPoint Document",
+    };
 
+    // Compound file names are compared without regard to case, by Office as well (MS-CFB §2.6.4).
+    private static readonly Dictionary<string, string> ForbiddenNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["VBA"] = VbaMessage,
+        ["Macros"] = VbaMessage,
+        ["_VBA_PROJECT"] = VbaMessage,
+        ["_VBA_PROJECT_CUR"] = VbaMessage,
+        ["PROJECTwm"] = VbaMessage,
+        ["Ctls"] = ActiveXMessage,
+        ["\u0003OCXNAME"] = ActiveXMessage,
+        ["\u0003OCXDATA"] = ActiveXMessage,
+        ["\u0001Ole10Native"] = PackageMessage,
+        ["Equation Native"] = EquationMessage,
+    };
+
+    // Classes that run, load or carry something else, or whose handlers have a history of memory corruption.
+    private static readonly Dictionary<Guid, string> ForbiddenClasses = new()
+    {
+        [new("0002CE02-0000-0000-C000-000000000046")] = EquationMessage, // Equation 3.0
+        [new("00021700-0000-0000-C000-000000000046")] = EquationMessage, // Equation 2.0
+        [new("0003000C-0000-0000-C000-000000000046")] = PackageMessage,
+        [new("F20DA720-C02F-11CE-927B-0800095AE340")] = PackageMessage,
+        [new("00000300-0000-0000-C000-000000000046")] = LinkMessage,     // StdOleLink
+        [new("79EAC9E0-BAF9-11CE-8C82-00AA004BA90B")] = LinkMessage,     // URL moniker
+        [new("ECABB0C7-7F19-11D2-978E-0000F8757E2A")] = LinkMessage,     // SOAP moniker
+        [new("06290BD0-48AA-11D2-8432-006008C3FBFC")] = ClassMessage,    // Windows Script Component
+        [new("06290BD3-48AA-11D2-8432-006008C3FBFC")] = ClassMessage,    // script moniker
+        [new("25336920-03F9-11CF-8FD0-00AA00686F13")] = ClassMessage,    // HTML document
+        [new("3050F4D8-98B5-11CF-BB82-00AA00BDCE0B")] = ClassMessage,    // HTML application
+        [new("8856F961-340A-11D0-A96B-00C04FD705A2")] = ClassMessage,    // Shell.Explorer.2
+        [new("EAB22AC3-30C1-11CF-A7EB-0000C05BAE0B")] = ClassMessage,    // Shell.Explorer.1
+        [new("D27CDB6E-AE6D-11CF-96B8-444553540000")] = ClassMessage,    // Flash
+        [new("BDD1F04B-858B-11D1-B16A-00C0F0283628")] = ClassMessage,    // MSCOMCTL ListView
+        [new("996BF5E0-8044-4650-ADEB-0B013914E99C")] = ClassMessage,    // MSCOMCTL ListView
+        [new("C74190B6-8589-11D1-B16A-00C0F0283628")] = ClassMessage,    // MSCOMCTL TreeView
+        [new("9181DC5F-E07D-418A-ACA6-8EEA1ECB8E9E")] = ClassMessage,    // MSCOMCTL TreeView
+    };
+
+    /// <param name="stream">The compound file; it must be seekable and stay open while embedded objects are read.</param>
+    /// <param name="mustBeDocument">True for an upload, which has to be a Word, Excel or PowerPoint file.</param>
+    /// <param name="maxEmbedded">More embedded objects than this are refused.</param>
+    /// <param name="pool">Buffers for the content scans.</param>
+    /// <param name="token">Cancels the inspection.</param>
+    public static async Task<CompoundFileVerdict> InspectAsync(
+        Stream stream, bool mustBeDocument, int maxEmbedded, ArrayPool<byte> pool, CancellationToken token)
+    {
         try
         {
-            return InspectCore(stream);
+            return await InspectCoreAsync(new CompoundFile(stream, token), mustBeDocument, maxEmbedded, pool, token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (InvalidDataException)
         {
             return CompoundFileVerdict.Unreadable;
         }
     }
 
-    private static CompoundFileVerdict InspectCore(Stream stream)
+    private static async Task<CompoundFileVerdict> InspectCoreAsync(
+        CompoundFile file, bool mustBeDocument, int maxEmbedded, ArrayPool<byte> pool, CancellationToken token)
     {
-        long fileLength = stream.Length;
-        var header = new byte[512];
-        stream.Position = 0;
-        if (stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false) < header.Length)
-            return CompoundFileVerdict.Unreadable;
-
-        int sectorShift = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(30));
-        int miniSectorShift = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(32));
-        if (sectorShift is not (9 or 12) || miniSectorShift != 6)
-            return CompoundFileVerdict.Unreadable;
-
-        int sectorSize = 1 << sectorShift;
-        int miniSectorSize = 1 << miniSectorShift;
-        uint firstDirectorySector = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(48));
-        long miniCutoff = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(56));
-        uint firstMiniFatSector = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(60));
-
-        var fat = ReadFat(stream, header, sectorSize, fileLength);
-        if (fat == null)
-            return CompoundFileVerdict.Unreadable;
-
-        var directory = ReadChain(stream, fat, firstDirectorySector, sectorSize, fileLength);
-        if (directory == null)
-            return CompoundFileVerdict.Unreadable;
-
-        var entries = ParseDirectory(directory);
-        if (entries.Count == 0)
-            return CompoundFileVerdict.Unreadable;
-
-        // Encrypted OOXML (password-protected .docx/.xlsx/.pptx) is a CFB with these streams.
-        if (entries.Any(e => e.Name is "EncryptedPackage" or "EncryptionInfo"))
+        // A password-protected .docx/.xlsx/.pptx is a compound file with these two streams around the ciphertext.
+        if (file.Entries.Any(e => IsNamed(e, "EncryptedPackage") || IsNamed(e, "EncryptionInfo")))
             return CompoundFileVerdict.Encrypted;
+        if (mustBeDocument && !file.Entries.Any(e => !e.IsStorage && DocumentStreams.Contains(e.Name)))
+            return CompoundFileVerdict.Refused("The file is not a recognised Word, Excel or PowerPoint document.");
 
-        // Mini stream (root entry's chain) holds streams smaller than the cutoff.
-        var root = entries[0];
-        var miniFat = ReadMiniFat(stream, fat, firstMiniFatSector, sectorSize, fileLength);
-        var miniStream = new Lazy<byte[]?>(() => miniFat == null ? null : ReadChain(stream, fat, root.StartSector, sectorSize, fileLength));
-
-        byte[]? Read(CfbEntry entry, int maxBytes)
+        foreach (var entry in file.Entries)
         {
-            long size = (long)Math.Min(entry.Size, (ulong)fileLength);
-            if (size == 0)
-                return Array.Empty<byte>();
-
-            byte[]? data;
-            if (size >= miniCutoff)
-            {
-                data = ReadChain(stream, fat, entry.StartSector, sectorSize, fileLength, maxBytes);
-            }
-            else
-            {
-                if (miniFat == null || miniStream.Value == null)
-                    return null;
-                data = ReadMiniChain(miniStream.Value, miniFat, entry.StartSector, miniSectorSize, maxBytes);
-            }
-
-            return data?.AsSpan(0, (int)Math.Min(Math.Min(size, data.Length), maxBytes)).ToArray();
+            if (ForbiddenNames.TryGetValue(entry.Name, out var nameThreat))
+                return CompoundFileVerdict.Refused(nameThreat);
+            if (entry.IsStorage && ForbiddenClasses.TryGetValue(entry.ClassId, out var classThreat))
+                return CompoundFileVerdict.Refused(classThreat);
         }
 
-        foreach (var entry in entries)
+        var embedded = new List<EmbeddedObject>();
+        foreach (var entry in file.Entries)
         {
-            switch (entry.Name)
-            {
-                case "WordDocument" when IsEncryptedWord(Read(entry, 16)):
-                case "Workbook" or "Book" when IsEncryptedExcel(Read(entry, 4096)):
-                case "Current User" when IsEncryptedPowerPoint(Read(entry, 64)):
-                    return CompoundFileVerdict.Encrypted;
-            }
-        }
+            token.ThrowIfCancellationRequested();
+            if (entry.IsStorage)
+                continue;
 
-        return CompoundFileVerdict.NotEncrypted;
+            var finding = LegacyFinding.None;
+            if (IsNamed(entry, "WordDocument"))
+                finding = await LegacyWordRules.InspectAsync(file.Open(entry), pool, token).ConfigureAwait(false);
+            else if (IsNamed(entry, "Workbook") || IsNamed(entry, "Book"))
+                finding = LegacyExcelRules.Inspect(file.Open(entry), token);
+            else if (IsNamed(entry, "Current User"))
+                finding = LegacyPowerPointRules.InspectCurrentUser(file.Open(entry));
+            else if (IsNamed(entry, "PowerPoint Document"))
+                finding = await LegacyPowerPointRules.InspectAsync(file.Open(entry), embedded, maxEmbedded, pool, token).ConfigureAwait(false);
+            else if (IsNamed(entry, "\u0001Ole") && IsLink(file.Open(entry)))
+                finding = LegacyFinding.Refused(LinkMessage);
+            else if (HoldsFile(file, entry))
+                embedded.Add(new EmbeddedObject(() => file.Open(entry), entry.Size, IsGuess: false));
+
+            if (finding.IsEncrypted)
+                return CompoundFileVerdict.Encrypted;
+            if (finding.Threat != null)
+                return CompoundFileVerdict.Refused(finding.Threat);
+            if (embedded.Count > maxEmbedded)
+                return CompoundFileVerdict.Refused("The file contains too many embedded objects.");
+        }
+        return new CompoundFileVerdict(CompoundFileStatus.Inspected, null, embedded);
     }
 
-    // Word: FibBase is wIdent, nFib, unused, lid, pnNext (2 bytes each) then a uint16 bit field at offset 10;
-    // fEncrypted is bit 8 of that field (MS-DOC §2.5.2).
-    private static bool IsEncryptedWord(byte[]? fib)
-        => fib is { Length: >= 12 }
-           && BinaryPrimitives.ReadUInt16LittleEndian(fib.AsSpan(0)) == 0xA5EC
-           && (BinaryPrimitives.ReadUInt16LittleEndian(fib.AsSpan(10)) & 0x0100) != 0;
+    private static bool IsNamed(CompoundFileEntry entry, string name) => entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase);
 
-    // Excel: a FILEPASS record (type 0x002F) among the first records means the workbook is encrypted (MS-XLS §2.4.117).
-    private static bool IsEncryptedExcel(byte[]? book)
+    /// <summary>
+    /// The "\1Ole" stream says whether an object is embedded or linked (MS-OLEDS §2.3.3): bit 0 of its flags. The
+    /// class of a moniker, which names what a link opens, is looked for as well in case the flag was cleared.
+    /// </summary>
+    private static bool IsLink(CompoundFileStream stream)
     {
-        if (book is not { Length: >= 4 } || BinaryPrimitives.ReadUInt16LittleEndian(book) != 0x0809)
-            return false;
-
-        int offset = 0;
-        for (int records = 0; records < 16 && offset + 4 <= book.Length; records++)
-        {
-            ushort type = BinaryPrimitives.ReadUInt16LittleEndian(book.AsSpan(offset));
-            ushort size = BinaryPrimitives.ReadUInt16LittleEndian(book.AsSpan(offset + 2));
-            if (type == 0x002F)
+        var data = new byte[Math.Min(stream.Length, 4096)];
+        stream.ReadExactly(data);
+        if (data.Length >= 8 && (data[4] & 1) != 0)
+            return true;
+        for (int i = 0; i + 16 <= data.Length; i++)
+            if (ForbiddenClasses.ContainsKey(new Guid(data.AsSpan(i, 16))))
                 return true;
-            offset += 4 + size;
-        }
         return false;
     }
 
-    // PowerPoint: CurrentUserAtom is an 8-byte record header, a 4-byte size, then headerToken;
-    // 0xF3D1C4DF means not encrypted, 0xE391C05F means encrypted (MS-PPT §2.3.2).
-    private static bool IsEncryptedPowerPoint(byte[]? currentUser)
-        => currentUser is { Length: >= 16 } && BinaryPrimitives.ReadUInt32LittleEndian(currentUser.AsSpan(12)) == 0xE391C05F;
-
-    private static uint[]? ReadFat(Stream stream, byte[] header, int sectorSize, long fileLength)
+    /// <summary>True for a stream that is itself a ZIP, compound or RTF file, such as the "Package" of an embedded .docx.</summary>
+    private static bool HoldsFile(CompoundFile file, CompoundFileEntry entry)
     {
-        var fatSectors = new List<uint>();
-        for (int i = 0; i < 109; i++)
-        {
-            uint sector = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(76 + i * 4));
-            if (sector == FreeSector)
-                break;
-            fatSectors.Add(sector);
-        }
-
-        // DIFAT sectors (for files with more than 109 FAT sectors) are followed with a visited guard.
-        uint difat = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(68));
-        var visitedDifat = new HashSet<uint>();
-        int perSector = sectorSize / 4;
-        while (difat != EndOfChain && difat != FreeSector && visitedDifat.Add(difat))
-        {
-            if (visitedDifat.Count > MaxSectors)
-                return null;
-            var sector = ReadSector(stream, difat, sectorSize, fileLength);
-            if (sector == null)
-                return null;
-            for (int i = 0; i < perSector - 1; i++)
-            {
-                uint entry = BinaryPrimitives.ReadUInt32LittleEndian(sector.AsSpan(i * 4));
-                if (entry != FreeSector)
-                    fatSectors.Add(entry);
-            }
-            difat = BinaryPrimitives.ReadUInt32LittleEndian(sector.AsSpan((perSector - 1) * 4));
-        }
-
-        var fat = new List<uint>();
-        foreach (var fatSector in fatSectors)
-        {
-            var sector = ReadSector(stream, fatSector, sectorSize, fileLength);
-            if (sector == null)
-                return null;
-            for (int i = 0; i < perSector; i++)
-                fat.Add(BinaryPrimitives.ReadUInt32LittleEndian(sector.AsSpan(i * 4)));
-            if (fat.Count > MaxSectors)
-                return null;
-        }
-        return fat.ToArray();
+        Span<byte> start = stackalloc byte[8];
+        start = start[..file.ReadStart(entry, start)];
+        return FileMagic.IsZip(start) || FileMagic.IsCompoundFile(start) || FileMagic.IsRtf(start);
     }
-
-    private static uint[]? ReadMiniFat(Stream stream, uint[] fat, uint firstMiniFatSector, int sectorSize, long fileLength)
-    {
-        var bytes = ReadChain(stream, fat, firstMiniFatSector, sectorSize, fileLength);
-        if (bytes == null)
-            return null;
-        var miniFat = new uint[bytes.Length / 4];
-        for (int i = 0; i < miniFat.Length; i++)
-            miniFat[i] = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(i * 4));
-        return miniFat;
-    }
-
-    /// <summary>Follows a FAT chain. Stops once <paramref name="maxBytes"/> are collected (only a prefix is inspected).</summary>
-    private static byte[]? ReadChain(Stream stream, uint[] fat, uint start, int sectorSize, long fileLength, int maxBytes = int.MaxValue)
-    {
-        using var buffer = new MemoryStream();
-        var visited = new HashSet<uint>();
-        uint sector = start;
-        while (sector != EndOfChain && sector != FreeSector && buffer.Length < maxBytes)
-        {
-            if (sector >= fat.Length || !visited.Add(sector) || visited.Count > MaxSectors)
-                return null;
-            var bytes = ReadSector(stream, sector, sectorSize, fileLength);
-            if (bytes == null)
-                return null;
-            buffer.Write(bytes);
-            sector = fat[sector];
-        }
-        return buffer.ToArray();
-    }
-
-    private static byte[]? ReadMiniChain(byte[] miniStream, uint[] miniFat, uint start, int miniSectorSize, int maxBytes)
-    {
-        using var buffer = new MemoryStream();
-        var visited = new HashSet<uint>();
-        uint sector = start;
-        while (sector != EndOfChain && sector != FreeSector && buffer.Length < maxBytes)
-        {
-            long offset = (long)sector * miniSectorSize;
-            if (sector >= miniFat.Length || offset + miniSectorSize > miniStream.Length || !visited.Add(sector) || visited.Count > MaxSectors)
-                return null;
-            buffer.Write(miniStream.AsSpan((int)offset, miniSectorSize));
-            sector = miniFat[sector];
-        }
-        return buffer.ToArray();
-    }
-
-    private static byte[]? ReadSector(Stream stream, uint sector, int sectorSize, long fileLength)
-    {
-        long offset = (long)(sector + 1) * sectorSize;
-        if (offset < 0 || offset + sectorSize > fileLength)
-            return null;
-        var bytes = new byte[sectorSize];
-        stream.Position = offset;
-        return stream.ReadAtLeast(bytes, sectorSize, throwOnEndOfStream: false) == sectorSize ? bytes : null;
-    }
-
-    private static List<CfbEntry> ParseDirectory(byte[] directory)
-    {
-        var entries = new List<CfbEntry>();
-        int count = Math.Min(directory.Length / DirectoryEntrySize, MaxDirectoryEntries);
-        for (int i = 0; i < count; i++)
-        {
-            int baseOffset = i * DirectoryEntrySize;
-            byte objectType = directory[baseOffset + 66];
-            if (objectType is not (1 or 2 or 5))
-                continue;
-
-            int nameLength = BinaryPrimitives.ReadUInt16LittleEndian(directory.AsSpan(baseOffset + 64));
-            if (nameLength is < 2 or > 64)
-                continue;
-
-            string name = Encoding.Unicode.GetString(directory.AsSpan(baseOffset, nameLength - 2));
-            uint startSector = BinaryPrimitives.ReadUInt32LittleEndian(directory.AsSpan(baseOffset + 116));
-            ulong size = BinaryPrimitives.ReadUInt64LittleEndian(directory.AsSpan(baseOffset + 120));
-            entries.Add(new CfbEntry(name, startSector, size));
-        }
-        return entries;
-    }
-
-    private readonly record struct CfbEntry(string Name, uint StartSector, ulong Size);
 }
 
-internal enum CompoundFileVerdict
+/// <summary>What the rules of one legacy format found.</summary>
+internal readonly record struct LegacyFinding(string? Threat, bool IsEncrypted)
 {
-    Unreadable,
-    NotEncrypted,
-    Encrypted,
+    public static LegacyFinding None => default;
+    public static LegacyFinding Encrypted => new(null, true);
+    public static LegacyFinding Refused(string threat) => new(threat, false);
+}
+
+/// <summary>Leading bytes of the container formats that need an inspection of their own.</summary>
+internal static class FileMagic
+{
+    public static bool IsZip(ReadOnlySpan<byte> start) => start.StartsWith("PK\x03\x04"u8);
+
+    public static bool IsRtf(ReadOnlySpan<byte> start) => start.StartsWith("{\\rt"u8);
+
+    public static bool IsCompoundFile(ReadOnlySpan<byte> start)
+        => start.StartsWith((ReadOnlySpan<byte>)[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
 }

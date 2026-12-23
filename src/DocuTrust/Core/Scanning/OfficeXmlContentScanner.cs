@@ -5,19 +5,18 @@ namespace DocuTrust.Core.Scanning;
 
 /// <summary>
 /// Streams one OOXML XML part (any part: body, headers, footnotes, comments, glossary, sheets, slides…) and
-/// looks for active content: Word field codes (DDE), Excel DDE links and DDE formulas.
+/// looks for active content: Word field codes (DDE, remote files), Excel DDE links and formulas, connections that
+/// refresh by themselves, PowerPoint program actions and ribbons that call macros.
 /// Malformed XML or a DTD throws <see cref="XmlException"/>, which callers treat as a failed (not clean) scan.
 /// </summary>
 internal static class OfficeXmlContentScanner
 {
-    private const char NestedFieldMarker = '\u0001';
-    private const int MaxFieldNesting = 32;
-    private const int MaxCapturedChars = 64 * 1024;
+    private const int MaxFormulaLength = 64 * 1024;
 
-    private const string DdeMessage = "DDE/DDEAUTO field code detected.";
-    private const string DynamicFieldMessage = "Field code whose type is computed by a nested field (obfuscation) detected.";
     private const string ExcelDdeMessage = "Excel DDE link or DDE formula detected.";
     private const string ExcelOleLinkMessage = "Excel external OLE link detected.";
+    private const string AutoRefreshMessage = "Data connection that fetches external data by itself detected.";
+    private const string RibbonMessage = "Custom ribbon that calls macros detected.";
 
     private static readonly HashSet<string> SpreadsheetNamespaces = new(StringComparer.Ordinal)
     {
@@ -25,14 +24,19 @@ internal static class OfficeXmlContentScanner
         "http://purl.oclc.org/ooxml/spreadsheetml/main",
     };
 
-    public static string? Scan(Stream stream, CancellationToken token)
+    /// <param name="stream">The part.</param>
+    /// <param name="styles">Shared by all parts of the package, because Word's styles are in a part of their own.</param>
+    /// <param name="token">Stops the scan.</param>
+    /// <returns>A threat message or null.</returns>
+    public static string? Scan(Stream stream, WordHiddenStyles styles, CancellationToken token)
     {
         using var reader = SafeXml.Create(stream);
 
-        var fields = new Stack<StringBuilder?>();        // open complex fields; null once past "separate"
-        StringBuilder? capture = null;                    // text of the element being captured
-        var captureKind = Capture.None;
+        var fields = new WordFieldReader(styles);
+        var formula = new StringBuilder(); // reused: a sheet can have a formula in every cell
+        bool inFormula = false;
         long nodes = 0;
+        bool ribbon = false;
 
         while (reader.Read())
         {
@@ -43,44 +47,16 @@ internal static class OfficeXmlContentScanner
             {
                 case XmlNodeType.Element:
                 {
+                    if (fields.Start(reader) is { } startThreat)
+                        return startThreat;
+
                     var name = reader.LocalName;
+                    ribbon |= reader.Depth == 0 && name == "customUI";
+                    if (ribbon && CallsMacro(reader))
+                        return RibbonMessage;
+
                     switch (name)
                     {
-                        case "fldSimple":
-                            if (CheckInstruction(GetAttribute(reader, "instr")) is { } simpleThreat)
-                                return simpleThreat;
-                            break;
-
-                        case "fldChar":
-                            var type = GetAttribute(reader, "fldCharType");
-                            if (string.Equals(type, "begin", StringComparison.OrdinalIgnoreCase))
-                            {
-                                if (fields.Count >= MaxFieldNesting)
-                                    return "Field codes are nested too deeply.";
-                                if (fields.Count > 0)
-                                    fields.Peek()?.Append(NestedFieldMarker);
-                                fields.Push(new StringBuilder());
-                            }
-                            else if (fields.Count > 0 && (string.Equals(type, "separate", StringComparison.OrdinalIgnoreCase)
-                                                          || string.Equals(type, "end", StringComparison.OrdinalIgnoreCase)))
-                            {
-                                var instruction = fields.Pop();
-                                if (instruction != null && CheckInstruction(instruction.ToString()) is { } fieldThreat)
-                                    return fieldThreat;
-                                if (string.Equals(type, "separate", StringComparison.OrdinalIgnoreCase))
-                                    fields.Push(null); // result region until "end"
-                            }
-                            break;
-
-                        case "instrText":
-                        case "delInstrText":
-                            if (!reader.IsEmptyElement)
-                            {
-                                capture = fields.Count > 0 && fields.Peek() != null ? fields.Peek() : new StringBuilder();
-                                captureKind = fields.Count > 0 && fields.Peek() != null ? Capture.FieldInstruction : Capture.LooseInstruction;
-                            }
-                            break;
-
                         case "ddeLink":
                             return ExcelDdeMessage;
 
@@ -91,18 +67,33 @@ internal static class OfficeXmlContentScanner
                         case "hlinkHover":
                         case "hlinkMouseOver":
                         case "cNvPr":
-                            if (GetAttribute(reader, "action") is { } action
+                            if (OfficeXml.GetAttribute(reader, "action") is { } action
                                 && (action.StartsWith("ppaction://program", StringComparison.OrdinalIgnoreCase)
                                     || action.StartsWith("ppaction://macro", StringComparison.OrdinalIgnoreCase)))
                                 return "PowerPoint run-program/macro action (ppaction) detected.";
+                            break;
+
+                        case "connection" when SpreadsheetNamespaces.Contains(reader.NamespaceURI):
+                            if (OfficeXml.IsOn(OfficeXml.GetAttribute(reader, "refreshOnLoad")) || OfficeXml.IsOn(OfficeXml.GetAttribute(reader, "interval")))
+                                return AutoRefreshMessage;
+                            break;
+
+                        case "queryTable" when SpreadsheetNamespaces.Contains(reader.NamespaceURI):
+                            if (OfficeXml.IsOn(OfficeXml.GetAttribute(reader, "refreshOnLoad")))
+                                return AutoRefreshMessage;
+                            break;
+
+                        case "webPr":
+                            if (OfficeXml.GetAttribute(reader, "url") is { } url && LinkRules.Classify(url) != LinkThreat.None)
+                                return "Web data connection with a network path or suspicious scheme detected.";
                             break;
 
                         case "f":
                         case "definedName":
                             if (!reader.IsEmptyElement && SpreadsheetNamespaces.Contains(reader.NamespaceURI))
                             {
-                                capture = new StringBuilder();
-                                captureKind = Capture.Formula;
+                                formula.Clear();
+                                inFormula = true;
                             }
                             break;
                     }
@@ -113,105 +104,74 @@ internal static class OfficeXmlContentScanner
                 case XmlNodeType.CDATA:
                 case XmlNodeType.Whitespace:
                 case XmlNodeType.SignificantWhitespace:
-                    if (capture != null)
+                    if (inFormula)
                     {
-                        capture.Append(reader.Value);
-                        if (capture.Length > MaxCapturedChars)
+                        formula.Append(reader.Value);
+                        if (formula.Length > MaxFormulaLength)
                             return "Field code or formula exceeds the inspection size limit.";
+                    }
+                    else if (fields.ReadsText && fields.Text(reader.Value) is { } textThreat)
+                    {
+                        return textThreat;
                     }
                     break;
 
                 case XmlNodeType.EndElement:
-                    if (capture != null && reader.LocalName is "instrText" or "delInstrText" or "f" or "definedName")
+                    if (fields.End(reader) is { } endThreat)
+                        return endThreat;
+                    if (inFormula && reader.LocalName is "f" or "definedName")
                     {
-                        var text = capture.ToString();
-                        var kind = captureKind;
-                        capture = null;
-                        captureKind = Capture.None;
-
-                        if (kind == Capture.LooseInstruction && CheckInstruction(text) is { } looseThreat)
-                            return looseThreat;
-                        if (kind == Capture.Formula && IsDdeFormula(text))
+                        inFormula = false;
+                        if (IsDdeFormula(formula))
                             return ExcelDdeMessage;
                     }
                     break;
             }
         }
-
-        // Fields left open at the end of the part are still evaluated.
-        foreach (var open in fields)
-        {
-            if (open != null && CheckInstruction(open.ToString()) is { } openThreat)
-                return openThreat;
-        }
-        return null;
-    }
-
-    /// <summary>Checks a complete field instruction. Word field names are case-insensitive.</summary>
-    internal static string? CheckInstruction(string? instruction)
-    {
-        if (string.IsNullOrEmpty(instruction))
-            return null;
-
-        var text = instruction.AsSpan().TrimStart(" \t\r\n\"' ".AsSpan());
-        if (text.IsEmpty)
-            return null;
-
-        // The field type itself comes from a nested field (e.g. QUOTE with character codes): treat as obfuscation.
-        if (text[0] == NestedFieldMarker)
-            return DynamicFieldMessage;
-
-        int end = text.IndexOfAny(" \t\r\n\"\\ ".AsSpan());
-        var fieldType = end < 0 ? text : text[..end];
-        if (fieldType.Equals("DDE", StringComparison.OrdinalIgnoreCase)
-            || fieldType.Equals("DDEAUTO", StringComparison.OrdinalIgnoreCase))
-            return DdeMessage;
-
-        return null;
+        return fields.Complete();
     }
 
     /// <summary>
     /// In Excel formulas '|' only appears outside string literals and quoted sheet names in DDE references
     /// (<c>service|'topic'!item</c>).
     /// </summary>
-    internal static bool IsDdeFormula(string formula)
+    private static bool IsDdeFormula(StringBuilder formula)
     {
         bool inString = false, inSheetName = false;
-        foreach (char c in formula)
+        foreach (var chunk in formula.GetChunks())
         {
-            if (c == '"' && !inSheetName)
-                inString = !inString;
-            else if (c == '\'' && !inString)
-                inSheetName = !inSheetName;
-            else if (c == '|' && !inString && !inSheetName)
-                return true;
+            foreach (char c in chunk.Span)
+            {
+                if (c == '"' && !inSheetName)
+                    inString = !inString;
+                else if (c == '\'' && !inString)
+                    inSheetName = !inSheetName;
+                else if (c == '|' && !inString && !inSheetName)
+                    return true;
+            }
         }
         return false;
     }
 
-    private static string? GetAttribute(XmlReader reader, string localName)
+    /// <summary>
+    /// Ribbon callbacks (<c>onLoad</c>, <c>onAction</c>, <c>getVisible</c>, <c>loadImage</c>) name a macro to run, which
+    /// may live in another file: <c>onLoad="\\host\x.dotm!Run"</c>. A document without macros has no use for them.
+    /// </summary>
+    private static bool CallsMacro(XmlReader reader)
     {
         if (!reader.HasAttributes)
-            return null;
+            return false;
 
-        string? value = null;
-        while (reader.MoveToNextAttribute())
+        bool found = false;
+        while (!found && reader.MoveToNextAttribute())
         {
-            if (reader.LocalName == localName)
-            {
-                value = reader.Value;
-                break;
-            }
+            var name = reader.LocalName;
+            found = reader.Prefix.Length == 0
+                && (name == "loadImage"
+                    || (name.Length > 3 && name.StartsWith("get", StringComparison.Ordinal) && char.IsUpper(name[3]))
+                    || (name.Length > 2 && name.StartsWith("on", StringComparison.Ordinal) && char.IsUpper(name[2])));
         }
         reader.MoveToElement();
-        return value;
-    }
-
-    private enum Capture
-    {
-        None,
-        FieldInstruction,
-        LooseInstruction,
-        Formula,
+        return found;
     }
 }

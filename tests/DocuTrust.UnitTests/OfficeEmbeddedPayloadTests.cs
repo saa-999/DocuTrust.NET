@@ -148,7 +148,7 @@ public class OfficeEmbeddedPayloadTests
     {
         var builder = OoxmlBuilder.Word()
             .Part("word/embeddings/Microsoft_Excel_Worksheet.xlsx", OoxmlBuilder.Excel().Build())
-            .Part("word/embeddings/oleObject1.bin", TestFiles.Cfb(4096, (512, TestFiles.Utf16("Workbook"))));
+            .Part("word/embeddings/oleObject1.bin", new CfbBuilder().Stream("CONTENTS", new byte[600]).Build());
 
         var result = await Scan(builder);
 

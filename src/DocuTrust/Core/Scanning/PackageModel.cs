@@ -28,11 +28,38 @@ internal sealed class PackageModel
 
     public IEnumerable<string> AllContentTypes => _defaults.Values.Concat(_overrides.Values);
 
-    /// <summary>Normalises a ZIP entry name or relationship target to an OPC part name ("/word/document.xml").</summary>
+    /// <summary>
+    /// Normalises a ZIP entry name or relationship target to an OPC part name ("/word/document.xml"). Slash style and
+    /// percent-encoding do not make a different part, so they are undone here, once, for every check.
+    /// </summary>
     public static string ToPartName(string name)
     {
-        var normalized = name.Replace('\\', '/');
+        var normalized = Uri.UnescapeDataString(name.Trim()).Replace('\\', '/');
         return normalized.StartsWith('/') ? normalized : "/" + normalized;
+    }
+
+    /// <summary>
+    /// The part a relationship points to, resolved against the part that owns the <c>.rels</c> file: a target in
+    /// "/word/_rels/document.xml.rels" is relative to "/word/".
+    /// </summary>
+    public static string ResolveTarget(string relationshipsPartName, string target)
+    {
+        var path = Uri.UnescapeDataString(target.Trim()).Replace('\\', '/');
+        if (!path.StartsWith('/'))
+        {
+            int folder = relationshipsPartName.LastIndexOf("/_rels/", StringComparison.OrdinalIgnoreCase);
+            path = relationshipsPartName[..(Math.Max(folder, 0) + 1)] + path;
+        }
+
+        var segments = new List<string>();
+        foreach (var segment in path.Split('/'))
+        {
+            if (segment == ".." && segments.Count > 0)
+                segments.RemoveAt(segments.Count - 1);
+            else if (segment is not ("" or "." or ".."))
+                segments.Add(segment);
+        }
+        return "/" + string.Join('/', segments);
     }
 
     public string? ContentTypeOf(string partName)
@@ -53,12 +80,12 @@ internal sealed class PackageModel
             if (reader.NodeType != XmlNodeType.Element)
                 continue;
 
-            var contentType = reader.GetAttribute("ContentType");
+            var contentType = reader.GetAttribute("ContentType")?.Trim();
             if (contentType == null)
                 continue;
 
             if (reader.LocalName == "Default" && reader.GetAttribute("Extension") is { } extension)
-                model._defaults[extension.TrimStart('.')] = contentType;
+                model._defaults[extension.Trim().TrimStart('.')] = contentType;
             else if (reader.LocalName == "Override" && reader.GetAttribute("PartName") is { } partName)
                 model._overrides[ToPartName(partName)] = contentType;
         }
@@ -75,9 +102,10 @@ internal sealed class PackageModel
                 continue;
 
             relationships.Add(new PackageRelationship(
-                reader.GetAttribute("Type") ?? string.Empty,
+                reader.GetAttribute("Type")?.Trim() ?? string.Empty,
                 reader.GetAttribute("Target") ?? string.Empty,
-                string.Equals(reader.GetAttribute("TargetMode"), "External", StringComparison.OrdinalIgnoreCase)));
+                // Anything that is not plainly "Internal" gets the stricter checks for external targets.
+                !(reader.GetAttribute("TargetMode")?.Trim() ?? "Internal").Equals("Internal", StringComparison.OrdinalIgnoreCase)));
         }
         return relationships;
     }

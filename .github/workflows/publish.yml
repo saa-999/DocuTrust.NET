@@ -13,11 +13,17 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      # Actions are pinned to commits, because a tag can be moved to other code. Dependabot keeps them current.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          dotnet-version: '8.0.x'
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: Read version from tag
         id: version
@@ -29,20 +35,24 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # The .NET 8 SDK cannot read DocuTrust.slnx; the test project references the library.
+      # Runs on both target frameworks; the test project references the library.
       - name: Test
         run: dotnet test tests/DocuTrust.UnitTests/DocuTrust.UnitTests.csproj --configuration Release
 
       - name: Pack
-        run: dotnet pack src/DocuTrust/DocuTrust.csproj --configuration Release -p:Version=${{ steps.version.outputs.version }} --output nupkg
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: dotnet pack src/DocuTrust/DocuTrust.csproj --configuration Release -p:Version="$VERSION" --output nupkg
 
       # Trusted publishing: the policy on nuget.org trusts saa-999/DocuTrust.NET and this workflow file,
       # so no long-lived API key is stored in the repository.
       - name: NuGet login
         id: login
-        uses: NuGet/login@v1
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: Dev-TF
 
       - name: Push
-        run: dotnet nuget push "nupkg/*.nupkg" --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push "nupkg/*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate

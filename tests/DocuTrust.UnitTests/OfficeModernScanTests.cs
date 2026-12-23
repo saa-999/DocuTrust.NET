@@ -119,13 +119,14 @@ public class OfficeModernScanTests
     }
 
     [Fact]
-    public async Task LegacyTextExtraction_NonSeekableStream_ReturnsText()
+    public async Task LegacyTextExtraction_NonSeekableStream_FailsClosedWithoutThrowing()
     {
-        var content = TestFiles.Cfb(8192, (5000, TestFiles.Ascii("PlainWords")));
+        var content = CfbBuilder.Word(TestFiles.Ascii("PlainWords")).Build();
         var file = new StreamFormFile(() => new TrickleStream(content, seekable: false), content.Length, "a.doc");
 
         var result = await new DocuTrustOfficeScanner().GetPageAsync(1, 1, file);
 
-        Assert.Contains("PlainWords", result.Page);
+        Assert.False(result.IsClean);
+        Assert.Null(result.Page);
     }
 }

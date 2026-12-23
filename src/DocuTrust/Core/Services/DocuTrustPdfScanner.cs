@@ -74,65 +74,100 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
     }
 
     /// <summary>
-    /// One raw pass over the bytes (size, header, dangerous names), then exactly one PdfPig parse that serves both
-    /// the structural checks and, when requested, text extraction.
+    /// One raw pass over the bytes (size, header, dangerous names, traps for the parser), then one PdfPig parse with
+    /// the trees hidden for the structural checks. Text extraction needs the page tree, so it opens the file again,
+    /// after the checks have shown that the tree is safe to expand.
     /// </summary>
     private async Task<DocuTrustFileCheckResult> ScanCoreAsync(IFormFile file, Func<PdfDocument, DocuTrustFileCheckResult>? extract, CancellationToken token)
     {
         // Raw bytes first: obviously hostile files never reach the parser, and objects the parser never
         // surfaces (unreferenced, older incremental revisions) are still seen.
-        var rawThreat = await RawScanAsync(file, token);
+        var preflight = new PdfPreflight(_limits.MaxObjects);
+        var rawThreat = await RawScanAsync(file, preflight, token);
         if (rawThreat != null)
             return rawThreat;
 
         using var stream = file.OpenReadStream();
-        PdfDocument pdf;
+        if (!stream.CanSeek)
+            return new DocuTrustFileCheckResult { IsClean = false, Message = "PDF scanning requires a seekable stream.", IsScanned = false };
+        BytePatch[] hideTrees = [.. preflight.KidsPatches, .. preflight.ReferencePatches];
+        Array.Sort(hideTrees, (a, b) => a.Position.CompareTo(b.Position));
+        PdfParserStream guarded = new(stream, hideTrees, token, preflight.PlainObjectStreams);
+        var result = Parse(guarded, new PdfDecodeLimiter(_limits, hideTrees: true), Inspect, token);
+
+        return result.IsClean && extract != null
+            ? Parse(new PdfParserStream(stream, [.. preflight.ReferencePatches], token), new PdfDecodeLimiter(_limits), (pdf, _) => extract(pdf), token)
+            : result;
+
+        DocuTrustFileCheckResult Inspect(PdfDocument pdf, PdfDecodeLimiter limiter) =>
+            InspectStructure(pdf, limiter, token) is { } threat
+                ? new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = pdf.IsEncrypted, Message = threat, IsScanned = true }
+                : new DocuTrustFileCheckResult { IsClean = true, IsEncrypted = pdf.IsEncrypted, Message = "The PDF file passed behavioral analysis.", IsScanned = true };
+    }
+
+    /// <summary>
+    /// Opens the file with PdfPig, runs <paramref name="use"/> on it and disposes <paramref name="stream"/>. Whatever the
+    /// file makes the parser do becomes a verdict; only cancellation and a failure to read the upload itself are thrown.
+    /// </summary>
+    private static DocuTrustFileCheckResult Parse(
+        PdfParserStream stream,
+        PdfDecodeLimiter limiter,
+        Func<PdfDocument, PdfDecodeLimiter, DocuTrustFileCheckResult> use,
+        CancellationToken token)
+    {
+        // Every stream PdfPig decodes goes through the limiter, which refuses decompression bombs before the
+        // decoded bytes are allocated, and every byte it reads comes from the guarded stream. The lenient parser may
+        // swallow their exceptions and carry on without the data (which would hide its objects), so both are asked
+        // again at the end.
+        using var _ = stream;
+        DocuTrustFileCheckResult result;
         try
         {
-            pdf = PdfDocument.Open(stream, new ParsingOptions());
+            using var pdf = PdfDocument.Open(stream, new ParsingOptions { FilterProvider = limiter });
+            result = use(pdf, limiter);
         }
         catch (PdfDocumentEncryptedException)
         {
             // The content could not be decrypted, so nothing was scanned: never report it clean.
-            return new DocuTrustFileCheckResult { IsEncrypted = true, Message = "The PDF file is encrypted and cannot be scanned.", IsScanned = false, IsClean = false };
+            result = new DocuTrustFileCheckResult { IsEncrypted = true, Message = "The PDF file is encrypted and cannot be scanned.", IsScanned = false, IsClean = false };
+        }
+        catch (ScanLimitExceededException ex)
+        {
+            result = LimitExceeded(ex.Message);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new DocuTrustFileCheckResult { IsClean = false, Message = "A secure processing error occurred.", IsScanned = true };
+            result = new DocuTrustFileCheckResult { IsClean = false, Message = "The PDF file is damaged: it cannot be parsed.", IsScanned = true };
         }
 
-        using (pdf)
-        {
-            var threat = InspectStructure(pdf, token);
-            if (threat != null)
-                return new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = pdf.IsEncrypted, Message = threat, IsScanned = true };
-
-            if (extract != null)
-                return extract(pdf);
-
-            return new DocuTrustFileCheckResult { IsClean = true, IsEncrypted = pdf.IsEncrypted, Message = "The PDF file passed behavioral analysis.", IsScanned = true };
-        }
+        token.ThrowIfCancellationRequested();
+        stream.ReadFailure?.Throw();
+        return (limiter.Violation ?? stream.Violation) is { } violation ? LimitExceeded(violation) : result;
     }
 
-    private string? InspectStructure(PdfDocument pdf, CancellationToken token)
+    private string? InspectStructure(PdfDocument pdf, PdfDecodeLimiter limiter, CancellationToken token)
     {
         var catalog = pdf.Structure.Catalog.CatalogDictionary;
+        var resolver = new PdfObjectResolver(pdf);
 
-        if (ScanCatalogActions(catalog, pdf, out string actionMessage, token))
+        if (ScanCatalogActions(catalog, resolver, out string actionMessage, token))
             return actionMessage;
 
-        if (catalog.TryGet(NameToken.Names, out IToken? namesToken) && IsNamesDictionaryMalicious(namesToken, pdf, out string namesMessage, token))
+        if (catalog.TryGet(NameToken.Names, out IToken? namesToken) && IsNamesDictionaryMalicious(namesToken, resolver, out string namesMessage))
             return namesMessage;
 
         if (catalog.TryGet(NameToken.Create("AA"), out IToken? _))
             return "Suspicious Additional Actions (/AA) detected in catalog.";
 
-        if (catalog.TryGet(NameToken.Create("AcroForm"), out IToken? acroFormToken) && IsAcroFormSuspicious(acroFormToken, pdf, out string formMessage, token))
+        if (catalog.TryGet(NameToken.Create("AcroForm"), out IToken? acroFormToken) && IsAcroFormSuspicious(acroFormToken, resolver, out string formMessage, token))
             return $"Suspicious content in AcroForm: {formMessage}";
 
         // Every object reachable from the catalog (pages, annotations, outlines, name trees, fields, objects in
         // compressed object streams) — without parsing page content streams.
-        return PdfStructureWalker.FindThreat(pdf, token, _limits.MaxObjects);
+        return PdfTreeCheck.FindProblem(catalog, resolver, _limits.MaxObjects, token)
+            ?? PdfStructureWalker.FindThreat(catalog, resolver, token, _limits.MaxObjects)
+            // Then the names of every compressed object, including those the walk leaves out or cannot reach.
+            ?? PdfObjectStreamScanner.FindThreat(pdf, limiter, token);
     }
 
     /// <summary>Extracts words with limits on page count, glyphs per page and total characters (all fail closed).</summary>
@@ -175,13 +210,14 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
 
     private static DocuTrustFileCheckResult LimitExceeded(string message) => new() { IsClean = false, Message = message, IsScanned = true };
 
-    private async Task<DocuTrustFileCheckResult?> RawScanAsync(IFormFile file, CancellationToken token)
+    private async Task<DocuTrustFileCheckResult?> RawScanAsync(IFormFile file, PdfPreflight preflight, CancellationToken token)
     {
         if (file.Length > FileSize.MaxPdfSizeBytes)
             return new DocuTrustFileCheckResult { IsClean = false, Message = "File exceeds maximum safety size limit.", IsScanned = true };
 
         var scanner = new PdfRawScanner();
         bool validHeader = false;
+        bool holdsZip = false;
         ChunkReadResult read;
         using (var stream = file.OpenReadStream())
         {
@@ -194,9 +230,18 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
                         return true;
                     validHeader = true;
                     scanner.Feed(window);
+                    preflight.Feed(window, offset);
                     return false;
                 },
                 token).ConfigureAwait(false);
+
+            // The raw scan ignores stream bodies, where a complete archive would still open as a ZIP file.
+            if (validHeader && !read.LimitExceeded && stream.CanSeek)
+            {
+                holdsZip = ZipPreflight.HasDirectory(stream, _bufferPool);
+                if (scanner.Threat == null && !holdsZip)
+                    preflight.Complete(stream, token);
+            }
         }
         scanner.Complete();
 
@@ -206,18 +251,19 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         if (!validHeader)
             return new DocuTrustFileCheckResult { IsClean = false, Message = "Invalid PDF header signature.", IsScanned = true };
 
-        return scanner.Threat == null
+        var threat = scanner.Threat ?? (holdsZip ? PdfRawScanner.PolyglotMessage : preflight.Problem);
+        return threat == null
             ? null
-            : new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = scanner.SawEncrypt, Message = scanner.Threat, IsScanned = true };
+            : new DocuTrustFileCheckResult { IsClean = false, IsEncrypted = scanner.SawEncrypt, Message = threat, IsScanned = true };
     }
 
-    private bool ScanCatalogActions(DictionaryToken catalog, PdfDocument pdf, out string message, CancellationToken token)
+    private static bool ScanCatalogActions(DictionaryToken catalog, PdfObjectResolver resolver, out string message, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         message = string.Empty;
         if (catalog.TryGet(NameToken.OpenAction, out IToken? openAction))
         {
-            if (IsActionMalicious(openAction, pdf, out message, token))
+            if (IsActionMalicious(openAction, resolver, out message, token))
             {
                 message = $"Malicious OpenAction: {message}";
                 return true;
@@ -230,7 +276,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
     /// Walks an action and its <c>/Next</c> chain (a single action or an array of actions, ISO 32000-1 §12.6.2)
     /// iteratively. Exceeding the depth limit or revisiting an object (a cycle) is treated as malicious.
     /// </summary>
-    private bool IsActionMalicious(IToken root, PdfDocument pdf, out string message, CancellationToken cancellationToken)
+    private static bool IsActionMalicious(IToken root, PdfObjectResolver resolver, out string message, CancellationToken cancellationToken)
     {
         message = string.Empty;
         var pending = new Stack<(IToken Token, int Depth)>();
@@ -254,12 +300,12 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
                 return true;
             }
 
-            var actionDict = ResolveToDictionary(current, pdf, cancellationToken);
+            var actionDict = resolver.ResolveDictionary(current);
             if (actionDict == null)
                 continue;
 
             // Covers every dangerous /S type, /URI schemes and a /JS key without /S.
-            if (PdfThreatRules.Inspect(actionDict) is { } threat)
+            if (PdfThreatRules.Inspect(actionDict, resolver) is { } threat)
             {
                 message = threat;
                 return true;
@@ -267,7 +313,8 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
 
             if (actionDict.TryGet(NameToken.Create("Next"), out IToken? next))
             {
-                if (next is ArrayToken nextActions)
+                // The array itself may be stored in its own object.
+                if (resolver.Resolve(next) is ArrayToken nextActions)
                 {
                     foreach (var item in nextActions.Data)
                         pending.Push((item, depth + 1));
@@ -282,11 +329,10 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         return false;
     }
 
-    private bool IsNamesDictionaryMalicious(IToken token, PdfDocument pdf, out string message, CancellationToken cancellationToken)
+    private static bool IsNamesDictionaryMalicious(IToken token, PdfObjectResolver resolver, out string message)
     {
-        cancellationToken.ThrowIfCancellationRequested();
         message = string.Empty;
-        var namesDict = ResolveToDictionary(token, pdf, cancellationToken);
+        var namesDict = resolver.ResolveDictionary(token);
         if (namesDict == null) return false;
 
         if (namesDict.TryGet(NameToken.EmbeddedFiles, out _))
@@ -304,15 +350,15 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         return false;
     }
 
-    private bool IsAcroFormSuspicious(IToken token, PdfDocument pdf, out string message, CancellationToken cancellationToken)
+    private static bool IsAcroFormSuspicious(IToken token, PdfObjectResolver resolver, out string message, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         message = string.Empty;
-        var acroForm = ResolveToDictionary(token, pdf, cancellationToken);
+        var acroForm = resolver.ResolveDictionary(token);
         if (acroForm == null)
             return false;
 
-        if (PdfThreatRules.Inspect(acroForm) is { } formThreat)
+        if (PdfThreatRules.Inspect(acroForm, resolver) is { } formThreat)
         {
             message = formThreat;
             return true;
@@ -324,7 +370,7 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
         // Fields (and their /Kids) carry keystroke/format/validate/calculate scripts in /AA even without a widget.
         var pending = new Stack<(IToken Token, int Depth)>();
         var visited = new HashSet<UglyToad.PdfPig.Core.IndirectReference>();
-        if (Resolve(fieldsToken, pdf) is ArrayToken roots)
+        if (resolver.Resolve(fieldsToken) is ArrayToken roots)
             foreach (var field in roots.Data)
                 pending.Push((field, 0));
 
@@ -341,19 +387,19 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
             if (current is IndirectReferenceToken reference && !visited.Add(reference.Data))
                 continue;
 
-            var field = ResolveToDictionary(current, pdf, cancellationToken);
+            var field = resolver.ResolveDictionary(current);
             if (field == null)
                 continue;
 
-            if (PdfThreatRules.Inspect(field) is { } fieldThreat)
+            if (PdfThreatRules.Inspect(field, resolver) is { } fieldThreat)
             {
                 message = fieldThreat;
                 return true;
             }
-            if (field.TryGet(NameToken.A, out IToken? action) && IsActionMalicious(action, pdf, out message, cancellationToken))
+            if (field.TryGet(NameToken.A, out IToken? action) && IsActionMalicious(action, resolver, out message, cancellationToken))
                 return true;
 
-            if (field.TryGet(NameToken.Kids, out IToken? kidsToken) && Resolve(kidsToken, pdf) is ArrayToken kids)
+            if (field.TryGet(PdfPreflight.HiddenKids, out IToken? kidsToken) && resolver.Resolve(kidsToken) is ArrayToken kids)
                 foreach (var kid in kids.Data)
                     pending.Push((kid, depth + 1));
         }
@@ -361,34 +407,4 @@ internal class DocuTrustPdfScanner : IDocuTrustContentFile
     }
 
     private const int MaxFormFields = 100_000;
-
-    private static IToken? Resolve(IToken token, PdfDocument pdf)
-        => token is IndirectReferenceToken reference ? pdf.Structure.GetObject(reference.Data).Data : token;
-
-    private DictionaryToken? ResolveToDictionary(IToken token, PdfDocument pdf, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        try
-        {
-            if (token is DictionaryToken d) return d;
-            if (token is IndirectReferenceToken r)
-            {
-                var obj = pdf.Structure.GetObject(r.Data);
-                if (obj.Data is DictionaryToken dict) return dict;
-                // The stream bytes are already in memory once GetObject returns, and the declared /Length is
-                // attacker-controlled: always inspect the dictionary instead of skipping "large" objects.
-                if (obj.Data is StreamToken stream)
-                    return stream.StreamDictionary;
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            throw new DocuTrustValidationException("Error resolving PDF token to dictionary.", ex);
-        }
-        return null;
-    }
 }

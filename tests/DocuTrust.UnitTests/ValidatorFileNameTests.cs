@@ -76,6 +76,39 @@ public class ValidatorFileNameTests
         Assert.Contains("script extension", result.Message);
     }
 
+    // DT-059: these characters reorder the name on screen, so an executable looks like a document.
+    [Theory]
+    [InlineData("report\u202Efdp.pdf")]
+    [InlineData("report\u202Dx.pdf")]
+    [InlineData("report\u2067x\u2069.pdf")]
+    [InlineData("report\u2028x.pdf")]
+    [InlineData("<img src=x onerror=alert(1)>.pdf")]
+    [InlineData("a\" onmouseover=\"x.pdf")]
+    public async Task ClientNameThatShowsAsSomethingElse_IsInvalid(string fileName)
+    {
+        var result = await Validate(fileName);
+
+        Assert.False(result.IsValid);
+        Assert.Contains("characters that are not allowed", result.Message);
+    }
+
+    [Fact]
+    public async Task ClientNameLongerThanAFileSystemAllows_IsInvalid()
+    {
+        var result = await Validate(new string('a', 252) + ".pdf");
+
+        Assert.False(result.IsValid);
+        Assert.Contains("too long", result.Message);
+    }
+
+    [Fact]
+    public async Task ClientNameOfTheMaximumLength_IsValid()
+    {
+        var result = await Validate(new string('a', 251) + ".pdf");
+
+        Assert.True(result.IsValid, result.Message);
+    }
+
     [Theory]
     [InlineData("report.pdf")]
     [InlineData("invoice.exe.pdf")]
@@ -86,6 +119,8 @@ public class ValidatorFileNameTests
     [InlineData("null.pdf")]
     [InlineData("annual report 2026.pdf")]
     [InlineData("تقرير.pdf")]
+    [InlineData("تقرير\u200F 2026.pdf")]
+    [InlineData("گزارش\u200Cها.pdf")]
     [InlineData(".hidden.pdf")]
     [InlineData("blob")]
     public async Task PlainClientName_IsValid(string fileName)

@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  # The parsers in these packages read untrusted files, so their fixes matter as much as our own.
+  - package-ecosystem: nuget
+    directories:
+      - /src/DocuTrust
+      - /tests/DocuTrust.UnitTests
+    schedule:
+      interval: weekly

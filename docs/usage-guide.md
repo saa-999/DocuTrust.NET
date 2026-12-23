@@ -1,71 +1,95 @@
-# Usage Guide
+# Usage guide
 
-DocuTrust.NET provides several layers of protection. This guide walkthrough the main components.
+## Which check to use
 
-## 1. General File Validation
+| You want to know | Use | Reads |
+| --- | --- | --- |
+| Whether a file is what its name says | `IDocuTrustFileValidator` | The signature, and the directory of a ZIP or OLE file |
+| Whether a PDF or Office file acts by itself | `IDocuTrustContentScanner` | The whole file |
 
-The `IDocuTrustFileValidator` is your primary interface. It uses the `FileSignatures` library to verify that a file's content matches its extension.
+The two do not replace each other. A PDF that runs a script is a valid PDF, so the validator accepts it. The scanner takes the type from the bytes and does not look at the file name, so it does not notice a PDF called `invoice.exe`.
 
-### Why this way?
-Extensions are easily spoofed. By checking the "magic bytes" at the start of the file, we ensure that a `.pdf` is actually a PDF and not a renamed executable.
+## Accept several types
 
-```csharp
-// Check a file on disk
-var result = await _validator.ValidateFilePathAsync("path/to/file.pdf", ".pdf");
-```
-
-### Security behaviour
-- `expectedExtension` is required. An empty value returns `IsValid = false` (the detected type is still reported).
-- For uploads, the client file name must carry the expected extension when it has one (`invoice.pdf.exe` or
-  `invoice.html` with PDF bytes are rejected; names without an extension such as `blob` are accepted).
-- The client file name must be a plain name. Folder paths (`../../x.pdf`, `/etc/x.pdf`, `\\host\share\x.pdf`),
-  Windows device names (`CON.pdf`, `nul.pdf`) and a script extension before the real one (`shell.php.pdf`) are
-  rejected. Still, store uploads under a name you generate.
-- ZIP (OOXML) and OLE containers larger than 100 MB are rejected before format inspection. ZIP files with more than
-  65,535 entries, or whose directory can't be read, are rejected too.
-- `ValidateFileStreamAsync` restores your stream's position.
-- Paths are trusted input: canonicalise and confine them yourself (no traversal protection). FIFOs and other
-  non-regular files are rejected without being opened.
-- Validation identifies the file type only. It does not scan content for macros or scripts.
-
-## 2. Advanced PDF Scanning
-
-Behind the scenes, DocuTrust uses `PdfPig` to perform behavioral analysis.
-
-### Features
-- A raw-byte pre-scan (before parsing) finds dangerous names anywhere outside stream bodies, including `#xx`-escaped
-  names, unreferenced objects, older incremental-update revisions and appended ZIP archives (polyglots).
-- A structural walk inspects every object reachable from the catalog (pages, annotations, outlines, name trees,
-  form fields, compressed object streams) for JavaScript, `/Launch`, remote/embedded-document actions, form
-  submission, multimedia actions, `/AA` triggers, XFA, embedded files and dangerous URI targets.
-- Encrypted PDFs that cannot be decrypted are reported `IsClean = false`, `IsEncrypted = true`.
-- Text extraction runs the full scan first and is limited in pages, glyphs per page and characters.
-- Every limit, parse error or timeout fails closed (`IsClean = false`).
+The validator compares with one type at a time. Pick the expected type from a list of your own, and never from the upload alone:
 
 ```csharp
-// Internal scanners can be accessed if registered as concrete types 
-// or through the internal scanners (DocuTrustPdfScanner).
+string[] allowed = [".pdf", ".docx", ".xlsx"];
+
+string extension = Path.GetExtension(file.FileName).ToLowerInvariant();
+if (!allowed.Contains(extension))
+    return Results.BadRequest("Only PDF, Word and Excel files are accepted.");
+
+var type = await validator.ValidateFileAsync(file, extension);
 ```
 
-## 3. Microsoft Office Scanning
+## Store the upload safely
 
-Using `Open-XML-SDK`, DocuTrust parses `.docx`, `.xlsx`, and `.pptx` files. It also handles legacy binary formats (`.doc`, `.xls`).
+A clean result says that the file is not active. It does not say where it is safe to put it.
 
-### Features
-- **VBA/XLM Macro Detection:** macro content types, `vbaProject`/`wordVbaData`/`xlMacrosheet` relationships,
-  `vbaProject.bin`, `vbaData.xml` and Excel 4.0 macro sheets, however the parts are named.
-- **DDE Check:** field codes in every XML part (split runs, `fldSimple`, nested-field obfuscation), Excel DDE links
-  and DDE formulas.
-- **External content:** remote templates/frames/sub-documents, external OLE objects, UNC targets, protocol
-  handlers (`ms-msdt:`, `search-ms:`, …) and PowerPoint `ppaction://program`.
-- **Embedded Payloads:** executables by extension and by content (PE/ELF/Mach-O/LNK headers), OLE Package and
-  Equation Editor objects, and embedded packages inspected recursively.
-- **Encrypted documents:** password-protected `.docx/.xlsx/.pptx` and encrypted `.doc/.xls/.ppt` are reported
-  `IsClean = false`, `IsEncrypted = true`.
-- **Legacy Heuristics:** streamed keyword search (ASCII and UTF-16LE) in old binary formats.
+- **Generate the name.** Use something like `Guid.NewGuid()`, and keep the client's name only as text in your database.
+- **Store outside the web root**, so that no request can reach the file directly.
+- **Send it as a download** with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`, if you can from another domain. One file can be valid in two formats, for example PDF and HTML.
+- **Scan before you share.** Keep a new upload where only your code can read it until it has passed.
 
-### Design Decision
-Office files are essentially ZIP packages. DocuTrust performs a two-pass check: first a bounded pass over every
-part of the ZIP (real decompressed sizes, a total budget and a compression-ratio limit against zip bombs, content
-types, relationships, XML content and payload sniffing), then the OpenXML SDK confirms the package is a valid
-document of its declared type. Any limit, parse error or timeout fails closed.
+## Choose limits
+
+```csharp
+builder.Services.AddDocuTrust(options =>
+{
+    options.MaxFileSizeBytes = 10 * 1024 * 1024;
+    options.MaxDecompressedBytes = 64 * 1024 * 1024;
+    options.ScanTimeout = TimeSpan.FromSeconds(20);
+});
+```
+
+| Limit | Default | Can be changed |
+| --- | --- | --- |
+| File size | 100 MB | Yes, up to 150 MB for PDF. Office files stay at 100 MB. |
+| Data decompressed from one file | 256 MB | Yes |
+| Time for one scan | 2 minutes | Yes |
+| One part of an Office file, decompressed | 20 MB | No |
+| One PDF stream, decompressed | 64 MB | No |
+| Compression ratio of parts and streams over 1 MB | 100 : 1 | No |
+| Parts in an Office file | 5,000 | No |
+| Documents embedded in each other | 3 levels | No |
+| Objects visited in a PDF | 200,000 | No |
+
+The options apply to the scanner. The validator has its own fixed limit of 100 MB and 65,535 entries for ZIP and OLE files.
+
+ASP.NET Core refuses request bodies over 30,000,000 bytes by default, before DocuTrust.NET sees them. To accept larger files, raise `MaxRequestBodySize` as well.
+
+## Explain a refusal
+
+`Message` is a fixed text, so you can log it and show it. These are the common ones:
+
+| Message contains | What it means | What a user can do |
+| --- | --- | --- |
+| `Encrypted` or `password-protected` | Nobody can look inside without the password. | Remove the password and upload again. |
+| `JavaScript`, `/JS`, `/AA` | The PDF runs a script, or does something when it is opened. Forms that calculate totals do this. | Print it to a new PDF. |
+| `Embedded file` | The PDF has an attachment. Some electronic invoices carry their XML this way. | Remove the attachment. |
+| `VBA macros`, `Excel 4.0 (XLM)` | The document contains program code. | Save as `.docx`, `.xlsx` or `.pptx`. |
+| `UNC path`, `network share` | Opening the file would send the user's Windows login to another computer. | Replace the link. |
+| `Data connection` | The workbook loads outside data by itself. | Break the connection, or turn off refresh on open. |
+| `size`, `ratio`, `budget`, `number of parts` | The file goes over a limit. | Split it, or raise the limit if it can be changed. |
+| `damaged`, `corrupt`, `not a valid` | The structure cannot be read. | Open it and save it again. |
+
+Do not build program logic on the text. It can change between versions; `IsClean`, `IsScanned` and `IsEncrypted` do not.
+
+## What happens inside
+
+**PDF.** The first pass reads the raw bytes in blocks of 64 KB and looks for dangerous names outside stream data. It also finds objects that nothing refers to and older versions of the document. The second pass parses the file once with PdfPig and follows every object from the document root. Values that are stored in another object are resolved before they are judged. The names in every compressed object are checked too.
+
+PdfPig runs behind a guard, because a stack overflow in a parser ends the whole process and no `catch` can stop it. The first pass finds the places where PdfPig would follow a loop: page trees, name trees and objects that are only a reference. PdfPig gets to see the file with those places disabled, and the scan checks them itself, step by step and with a limit. All reading goes through a stream that stops the parser when the time is up.
+
+**`.docx`, `.xlsx`, `.pptx`.** These are ZIP files. Each part is unpacked once, within a budget that counts the bytes that really come out. The scan checks its content type, its relationships, field codes, formulas and what its first bytes say it is. Two parts with one name are refused, because Office and a scanner might read different ones. At the end the Open XML SDK has to agree that the file is a document of its declared type.
+
+**`.doc`, `.xls`, `.ppt`.** These are small file systems. The scan lists every storage and stream, reads the records where each program keeps macros, links and embedded objects, and then searches all bytes for what the structure does not reach. A file whose structure cannot be read is refused.
+
+Documents embedded in other documents go through the same checks and share one budget.
+
+## Threads and lifetime
+
+`DocuTrustContentScanner` and `DocuTrustFileScanner` keep no state between calls. `AddDocuTrust()` registers the scanner as a singleton and the validator as scoped, and you can share either of them between threads.
+
+A scan mostly uses the processor. If you expect many large uploads at once, limit how many you scan at the same time, for example with a `SemaphoreSlim`, or scan in a background worker.

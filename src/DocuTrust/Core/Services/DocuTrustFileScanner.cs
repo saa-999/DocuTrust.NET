@@ -14,7 +14,7 @@ namespace DocuTrust.Core.Services;
 /// FileSignatures library and compares them to the expected extension.
 /// </summary>
 /// <remarks>
-/// The class holds no per-request state. Resolve it through <see cref="DocuTrust.Extensions.DocuTrustExtensions.AddDocuTrust"/>
+/// The class holds no per-request state. Resolve it through <see cref="DocuTrust.Extensions.DocuTrustExtensions.AddDocuTrust(Microsoft.Extensions.DependencyInjection.IServiceCollection)"/>
 /// or create it directly.
 /// </remarks>
 /// <example>
@@ -38,133 +38,43 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
     /// <inheritdoc />
     public Task<DocuTrustValidationResult> ValidateFilePathAsync(string filePath, string expectedExtension, CancellationToken token = default)
     {
-
         if (string.IsNullOrEmpty(filePath) || string.IsNullOrEmpty(expectedExtension))
-        {
-            return Task.FromException<DocuTrustValidationResult>(new DocuTrustValidationException("Input cannot be null or empty."));
-        }
-
+            return Fail("Input cannot be null or empty.");
         if (token.IsCancellationRequested)
-        {
             return Task.FromCanceled<DocuTrustValidationResult>(token);
-        }
-         
+
         try
         {
-
             using var fileStream = OpenRegularFile(filePath, out var notRegular);
             if (fileStream == null)
                 return Task.FromResult(notRegular!);
-            if (RefuseContainer(fileStream, fileStream.Length, token) is { } tooLarge)
-                return Task.FromResult(tooLarge);
-            var format = _inspector.DetermineFileFormat(fileStream);
-
-            if (format != null)
-            {
-
-
-                string normalizedExpected = expectedExtension.StartsWith(".") ? expectedExtension[1..] : expectedExtension;
-                if (normalizedExpected.Equals(format.Extension, StringComparison.OrdinalIgnoreCase))
-                {
-                    return Task.FromResult(
-
-                        new DocuTrustValidationResult
-                        {
-                            IsValid = true,
-                            ActualMimeType = format.MediaType,
-                            ActualExtension = format.Extension,
-                            Message = $"[DocuTrust] Validation successful: {format.MediaType} ({format.Extension})."
-                        }
-                        );
-                }
-
-
-
-            }
-
-
-            return Task.FromResult(
-
-                new  DocuTrustValidationResult
-                {
-                    IsValid = false,
-                    ActualMimeType = format?.MediaType,
-                    ActualExtension = format?.Extension,
-                    Message = "[DocuTrust] Validation failed: Incorrect file format."
-                }
-
-                );
+            return Task.FromResult(RefuseContainer(fileStream, fileStream.Length, token)
+                ?? Compare(_inspector.DetermineFileFormat(fileStream), expectedExtension));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return Task.FromException<DocuTrustValidationResult>(new DocuTrustValidationException("Validation failed for the provided path.", ex));
+            return Fail("Validation failed for the provided path.", ex);
         }
     }
 
     /// <inheritdoc />
-    public  Task<DocuTrustValidationResult> ValidateFileStreamAsync(Stream fileStream, string expectedExtension , CancellationToken token)
+    public Task<DocuTrustValidationResult> ValidateFileStreamAsync(Stream fileStream, string expectedExtension, CancellationToken token)
     {
-
         if (fileStream == null || string.IsNullOrEmpty(expectedExtension))
-        {
-            return Task.FromException<DocuTrustValidationResult>(new DocuTrustValidationException("Input cannot be null or empty."));
-        }
-            
-            if (token.IsCancellationRequested)
-            {
-                return Task.FromCanceled<DocuTrustValidationResult>(token);
-             }
+            return Fail("Input cannot be null or empty.");
+        if (token.IsCancellationRequested)
+            return Task.FromCanceled<DocuTrustValidationResult>(token);
 
         // The inspector seeks to 0 and leaves the stream there; the caller's position is restored afterwards.
         long? originalPosition = fileStream.CanSeek ? fileStream.Position : null;
         try
         {
-            if (RefuseContainer(fileStream, fileStream.CanSeek ? fileStream.Length : 0, token) is { } tooLarge)
-                return Task.FromResult(tooLarge);
-            var format = _inspector.DetermineFileFormat(fileStream);
-
-            if (format != null)
-            {
-             
-                string normalizedExpected = expectedExtension.StartsWith(".") ? expectedExtension[1..] : expectedExtension;
-                if (normalizedExpected.Equals(format.Extension, StringComparison.OrdinalIgnoreCase))
-                {
-                    return Task.FromResult(
-
-                        new DocuTrustValidationResult
-                        {
-                            IsValid = true,
-                            ActualMimeType = format.MediaType,
-                            ActualExtension = format.Extension,
-                            Message = $"[DocuTrust] Validation successful: {format.MediaType} ({format.Extension})."
-                        }
-
-
-                        );
-                }
-
-            }
-
-
-
-
-            return Task.FromResult(
-
-                 new DocuTrustValidationResult
-                 {
-                     IsValid = false,
-                     ActualMimeType = format?.MediaType,
-                     ActualExtension = format?.Extension,
-                     Message = "[DocuTrust] Validation failed: Incorrect file format."
-                 }
-
-
-
-                );
+            return Task.FromResult(RefuseContainer(fileStream, fileStream.CanSeek ? fileStream.Length : 0, token)
+                ?? Compare(_inspector.DetermineFileFormat(fileStream), expectedExtension));
         }
-        catch (Exception ex) when(ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return Task.FromException<DocuTrustValidationResult>(new DocuTrustValidationException("Validation failed for the provided stream.", ex));
+            return Fail("Validation failed for the provided stream.", ex);
         }
         finally
         {
@@ -174,151 +84,101 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
     }
 
     /// <inheritdoc />
-    public  Task<DocuTrustValidationResult> GetFileTypeAsync(string filePath , CancellationToken token=default)
+    public Task<DocuTrustValidationResult> GetFileTypeAsync(string filePath, CancellationToken token = default)
     {
         if (string.IsNullOrEmpty(filePath))
-            return Task.FromException<DocuTrustValidationResult>(new DocuTrustValidationException("Input path cannot be null or empty."));
-
+            return Fail("Input path cannot be null or empty.");
         if (token.IsCancellationRequested)
             return Task.FromCanceled<DocuTrustValidationResult>(token);
 
-
         try
         {
-
-
             using var fileStream = OpenRegularFile(filePath, out var notRegular);
             if (fileStream == null)
                 return Task.FromResult(notRegular!);
-            if (RefuseContainer(fileStream, fileStream.Length, token) is { } tooLarge)
-                return Task.FromResult(tooLarge);
+            if (RefuseContainer(fileStream, fileStream.Length, token) is { } refused)
+                return Task.FromResult(refused);
 
             var format = _inspector.DetermineFileFormat(fileStream);
-
-            if (format != null)
-            {
-                return Task.FromResult(
-
-                     new DocuTrustValidationResult
-                     {
-                         IsValid = true,
-                         ActualMimeType = format.MediaType,
-                         ActualExtension = format.Extension,
-                         Message = $"[DocuTrust] Validation successful: {format.MediaType} ({format.Extension})."
-                     }
-
-
-                    );
-
-            }
-
-            return Task.FromResult(
-
-                 new DocuTrustValidationResult
-                 {
-                     IsValid = false,
-                     Message = "[DocuTrust] Validation failed: Could not determine file format."
-                 }
-
-
-                );
+            return Task.FromResult(format != null
+                ? Valid(format)
+                : Invalid(null, "[DocuTrust] Validation failed: Could not determine file format."));
         }
-        catch (Exception ex) when(ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return Task.FromException<DocuTrustValidationResult>(new DocuTrustValidationException("Validation failed for the provided path.", ex));
+            return Fail("Validation failed for the provided path.", ex);
         }
-
     }
 
     /// <inheritdoc />
-    public  Task<DocuTrustValidationResult> ValidateFileAsync(IFormFile file, string expectedExtension , CancellationToken token=default)
+    public Task<DocuTrustValidationResult> ValidateFileAsync(IFormFile file, string expectedExtension, CancellationToken token = default)
     {
         if (file == null)
-            return Task.FromException<DocuTrustValidationResult>(new DocuTrustValidationException("Input file cannot be null."));
-
+            return Fail("Input file cannot be null.");
         if (file.Length == 0)
-            return Task.FromResult(
-
-                new DocuTrustValidationResult { IsValid = false, Message = "[DocuTrust] Validation failed: The provided file is empty." }
-
-                );
+            return Task.FromResult(Invalid(null, "[DocuTrust] Validation failed: The provided file is empty."));
         if (token.IsCancellationRequested)
             return Task.FromCanceled<DocuTrustValidationResult>(token);
 
         try
         {
-           
             using var fileStream = file.OpenReadStream();
-            if (RefuseContainer(fileStream, Math.Max(file.Length, fileStream.CanSeek ? fileStream.Length : 0), token) is { } tooLarge)
-                return Task.FromResult(tooLarge);
+            if (RefuseContainer(fileStream, Math.Max(file.Length, fileStream.CanSeek ? fileStream.Length : 0), token) is { } refused)
+                return Task.FromResult(refused);
 
             var format = _inspector.DetermineFileFormat(fileStream);
 
             // Fail closed: without an expected type there is nothing to validate against, and "any recognised
             // format" includes executables. The detection result is still reported for callers that need it.
-            if (string.IsNullOrWhiteSpace(expectedExtension) || expectedExtension.Trim() == ".")
-            {
-                return Task.FromResult(new DocuTrustValidationResult
-                {
-                    IsValid = false,
-                    ActualMimeType = format?.MediaType,
-                    ActualExtension = format?.Extension,
-                    Message = "[DocuTrust] Validation failed: an expected extension is required."
-                });
-            }
+            var expected = Normalize(expectedExtension);
+            if (expected.Length == 0)
+                return Task.FromResult(Invalid(format, "[DocuTrust] Validation failed: an expected extension is required."));
 
-            if (format != null)
-            {
-                string normalizedExpected = expectedExtension.StartsWith(".") ? expectedExtension[1..] : expectedExtension;
-                if (normalizedExpected.Equals(format.Extension, StringComparison.OrdinalIgnoreCase))
-                {
-                    // The bytes match; the client-supplied name must not claim a different (e.g. executable or
-                    // script) type, because applications often store or serve files under that name.
-                    var nameProblem = CheckClientFileName(file.FileName, normalizedExpected);
-                    if (nameProblem != null)
-                    {
-                        return Task.FromResult(new DocuTrustValidationResult
-                        {
-                            IsValid = false,
-                            ActualMimeType = format.MediaType,
-                            ActualExtension = format.Extension,
-                            Message = nameProblem
-                        });
-                    }
-
-                    return Task.FromResult(new DocuTrustValidationResult
-                    {
-                        IsValid = true,
-                        ActualMimeType = format.MediaType,
-                        ActualExtension = format.Extension,
-                        Message = $"[DocuTrust] Validation successful: {format.MediaType} ({format.Extension})."
-                    });
-                }
-            }
-
-            return Task.FromResult(
-
-
-                new DocuTrustValidationResult
-                {
-                    IsValid = false,
-                    ActualMimeType = format?.MediaType,
-                    ActualExtension = format?.Extension,
-                    Message = "[DocuTrust] Validation failed: Incorrect file format."
-                }
-
-
-                );
+            // The bytes match; the client-supplied name must not claim a different (e.g. executable or script) type,
+            // because applications often store or serve files under that name.
+            var result = Compare(format, expected);
+            return Task.FromResult(result.IsValid && CheckClientFileName(file.FileName, expected) is { } nameProblem
+                ? Invalid(format, nameProblem)
+                : result);
         }
-        catch (Exception ex) when(ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return Task.FromException<DocuTrustValidationResult>(
-
-                new DocuTrustValidationException("Validation failed for the provided file.", ex)
-
-                );
+            return Fail("Validation failed for the provided file.", ex);
         }
     }
+
+    /// <summary>"jpeg" and "jpg" name the same format, whichever of them the caller expects.</summary>
+    private static DocuTrustValidationResult Compare(FileFormat? format, string expectedExtension)
+        => format != null && SameExtension(format.Extension, Normalize(expectedExtension))
+            ? Valid(format)
+            : Invalid(format, "[DocuTrust] Validation failed: Incorrect file format.");
+
+    /// <summary>Removes surrounding spaces and the leading dot.</summary>
+    private static string Normalize(string? extension)
+    {
+        var trimmed = extension?.Trim() ?? string.Empty;
+        return trimmed.StartsWith('.') ? trimmed[1..] : trimmed;
+    }
+
+    private static DocuTrustValidationResult Valid(FileFormat format) => new()
+    {
+        IsValid = true,
+        ActualMimeType = format.MediaType,
+        ActualExtension = format.Extension,
+        Message = $"[DocuTrust] Validation successful: {format.MediaType} ({format.Extension}).",
+    };
+
+    private static DocuTrustValidationResult Invalid(FileFormat? format, string message) => new()
+    {
+        IsValid = false,
+        ActualMimeType = format?.MediaType,
+        ActualExtension = format?.Extension,
+        Message = message,
+    };
+
+    private static Task<DocuTrustValidationResult> Fail(string message, Exception? inner = null)
+        => Task.FromException<DocuTrustValidationResult>(
+            inner == null ? new DocuTrustValidationException(message) : new DocuTrustValidationException(message, inner));
 
     /// <summary>
     /// Opens a path for inspection only if it resolves (through symlinks) to a non-empty regular file.
@@ -437,14 +297,16 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         if (string.IsNullOrEmpty(fileName))
             return null;
 
+        // File systems stop at 255. Longer names are cut off, possibly right before the extension checked here.
+        if (fileName.Length > MaxFileNameLength)
+            return "[DocuTrust] Validation failed: the file name is too long.";
+
         // A name is a name, not a path. Apps that join it to their upload folder would otherwise write wherever
         // "../../", "/etc/..." or "\\host\share\..." points. Browsers have sent only the name for years.
         if (fileName.IndexOfAny(['/', '\\']) >= 0)
             return "[DocuTrust] Validation failed: the file name must not contain a folder path.";
 
-        // Control characters (including NUL truncation) and ':' (NTFS alternate data streams, "evil.asp:.pdf")
-        // make the stored name differ from the one validated here.
-        if (fileName.Any(c => char.IsControl(c) || c == ':'))
+        if (fileName.AsSpan().ContainsAny(ForbiddenNameCharacters) || fileName.Any(char.IsControl))
             return "[DocuTrust] Validation failed: the file name contains characters that are not allowed.";
 
         // Windows drops trailing dots and spaces: "evil.html." is saved as "evil.html", and ". ." becomes nothing.
@@ -499,6 +361,19 @@ public class DocuTrustFileScanner : IDocuTrustFileValidator
         var stem = (dot < 0 ? name : name[..dot]).TrimEnd(' ');
         return WindowsDeviceNames.Contains(stem);
     }
+
+    private const int MaxFileNameLength = 255;
+
+    /// <summary>
+    /// Characters that make a name show or store as something else. Control characters are refused as well.
+    /// The marks and joiners that Arabic, Persian and Hebrew names need (U+200C to U+200F) are not in this list.
+    /// </summary>
+    private static readonly SearchValues<char> ForbiddenNameCharacters = SearchValues.Create(
+        ":"                                      // NTFS alternate data stream: "evil.asp:.pdf" creates evil.asp
+        + "<>\""                                 // break out of HTML text and attributes, and of a quoted header
+        + "\u202A\u202B\u202C\u202D\u202E"       // reorder text: "report\u202Efdp.exe" is shown as "reportexe.pdf"
+        + "\u2066\u2067\u2068\u2069"            // the same through isolates
+        + "\u2028\u2029");                      // line breaks that are not control characters
 
     private const string NameNotAllowed = "[DocuTrust] Validation failed: the file name is not allowed.";
 

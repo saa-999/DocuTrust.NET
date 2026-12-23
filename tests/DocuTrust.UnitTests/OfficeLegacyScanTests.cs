@@ -109,7 +109,7 @@ public class OfficeLegacyScanTests
     [Fact]
     public async Task LegacyScan_CleanFile_IsClean()
     {
-        var content = TestFiles.Cfb(3 * ChunkSize + 123);
+        var content = CfbBuilder.Word(new byte[3 * ChunkSize + 123]).Build();
 
         var result = await new DocuTrustOfficeScanner().ScanFileContentAsync(TestFiles.FormFile(content, "a.doc"));
 
@@ -120,8 +120,8 @@ public class OfficeLegacyScanTests
     [Fact]
     public async Task LegacyTextExtraction_ShortReads_ReadsEntireFile()
     {
-        var content = TestFiles.Cfb(200_000, (150_000, TestFiles.Ascii("TAILMARKER")));
-        var file = new StreamFormFile(() => new TrickleStream(content, maxChunk: 4096, reportedLength: 3_221_225_472L), content.Length, "a.doc");
+        var content = CfbBuilder.Word([.. new byte[150_000], .. TestFiles.Ascii("TAILMARKER")]).Build();
+        var file = new StreamFormFile(() => new TrickleStream(content, maxChunk: 4096), content.Length, "a.doc");
 
         var result = await new DocuTrustOfficeScanner().GetPageAsync(1, 1, file);
 

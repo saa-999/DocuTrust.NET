@@ -13,6 +13,7 @@ internal sealed class BoundedReadStream : Stream
     private readonly long _compressedLength;
     private readonly int _maxRatio;
     private readonly long _ratioThreshold;
+    private ReadOnlyMemory<byte> _replay; // read ahead by PeekAsync, already counted
 
     public BoundedReadStream(Stream inner, long maxBytes, ScanBudget budget, long compressedLength, int maxRatio, long ratioThreshold)
     {
@@ -37,15 +38,36 @@ internal sealed class BoundedReadStream : Stream
         set => throw new NotSupportedException();
     }
 
+    /// <summary>
+    /// Returns the first bytes, fewer at the end of the content, and leaves them to be read again. Deciding what a part
+    /// is and then reading it takes one decompression instead of two. Call it before the first read.
+    /// </summary>
+    public async ValueTask<ReadOnlyMemory<byte>> PeekAsync(int count, CancellationToken token)
+    {
+        var start = new byte[count];
+        int length = await this.ReadAtLeastAsync(start, count, throwOnEndOfStream: false, token).ConfigureAwait(false);
+        return _replay = start.AsMemory(0, length);
+    }
+
     public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
 
-    public override int Read(Span<byte> buffer) => Account(_inner.Read(buffer));
+    public override int Read(Span<byte> buffer) => _replay.IsEmpty ? Account(_inner.Read(buffer)) : Replay(buffer);
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        => Account(await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false));
+        => _replay.IsEmpty
+            ? Account(await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false))
+            : Replay(buffer.Span);
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    private int Replay(Span<byte> buffer)
+    {
+        int count = Math.Min(buffer.Length, _replay.Length);
+        _replay.Span[..count].CopyTo(buffer);
+        _replay = _replay[count..];
+        return count;
+    }
 
     private int Account(int read)
     {

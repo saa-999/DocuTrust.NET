@@ -1,33 +1,76 @@
-# API Reference
+# API reference
+
+## AddDocuTrust
+
+Namespace `DocuTrust.Extensions`. Extension methods on `IServiceCollection`.
+
+| Method | Description |
+| --- | --- |
+| `AddDocuTrust()` | Registers `IDocuTrustFileValidator` (scoped) and `IDocuTrustContentScanner` (singleton) with the default limits. |
+| `AddDocuTrust(Action<DocuTrustScanOptions> configure)` | The same, with scan limits of your own. `configure` runs once, during the call. |
 
 ## IDocuTrustFileValidator
 
-Main entry point for file validation.
+Namespace `DocuTrust.Core.Abstractions`. Implemented by `DocuTrust.Core.Services.DocuTrustFileScanner`. Every method returns `Task<DocuTrustValidationResult>` and takes an optional `CancellationToken` as its last parameter.
 
-| Method | Parameters | Return | Description |
-| :--- | :--- | :--- | :--- |
-| `ValidateFileAsync` | `IFormFile file, string expectedExt` | `DocuTrustValidationResult` | Validates an uploaded file's signature and client file name against the expected extension (required). |
-| `ValidateFilePathAsync` | `string filePath, string expectedExt` | `DocuTrustValidationResult` | Validates a file on disk. The path is trusted input (no traversal protection). |
-| `ValidateFileStreamAsync` | `Stream stream, string expectedExt` | `DocuTrustValidationResult` | Validates a raw (seekable) stream; its position is restored. |
-| `GetFileTypeAsync` | `string filePath` | `DocuTrustValidationResult` | Detects the MIME type and extension of a file. |
+| Method | Description |
+| --- | --- |
+| `ValidateFileAsync(IFormFile file, string expectedExtension)` | Checks the signature and the client file name of an upload. |
+| `ValidateFileStreamAsync(Stream fileStream, string expectedExtension)` | Checks the signature of a stream. Restores the position of a seekable stream. |
+| `ValidateFilePathAsync(string filePath, string expectedExtension)` | Checks the signature of a file on disk. The path is trusted input. |
+| `GetFileTypeAsync(string filePath)` | Detects the type of a file on disk without comparing it. The path is trusted input. |
+
+`expectedExtension` works with or without the leading dot.
 
 ## DocuTrustValidationResult
 
+Namespace `DocuTrust.Core.Models`.
+
 | Property | Type | Description |
-| :--- | :--- | :--- |
-| `IsValid` | `bool` | True if the file signature matches the expectation. |
-| `ActualMimeType` | `string?` | The detected MIME type (e.g., "application/pdf"). |
-| `ActualExtension` | `string?` | The detected extension (e.g., "pdf"). |
-| `Message` | `string?` | Descriptive result message. |
+| --- | --- | --- |
+| `IsValid` | `bool` | The file has the expected type. For `GetFileTypeAsync`: the type was recognised. |
+| `ActualMimeType` | `string?` | The detected MIME type, such as `application/pdf`. |
+| `ActualExtension` | `string?` | The detected extension without a dot, such as `pdf`. |
+| `Message` | `string?` | A fixed text that explains the result. |
 
-## Specialized Content Scanning (Internal)
+## IDocuTrustContentScanner
 
-These scanners are used by the library internally but represent the core logic.
+Namespace `DocuTrust.Core.Abstractions`. Implemented by `DocuTrust.Core.Services.DocuTrustContentScanner`. New in 1.3.0.
 
-### DocuTrustPdfScanner
-- `ScanFileContentAsync`: Deep behavioral scan.
-- `GetPageAsync`: Content extraction per page.
+| Method | Description |
+| --- | --- |
+| `ScanAsync(IFormFile file, CancellationToken token = default)` | Scans an upload. The type comes from the bytes; the client file name is not used. |
+| `ScanAsync(Stream stream, CancellationToken token = default)` | Scans a seekable stream from its beginning. Restores the position and leaves the stream open. |
 
-### DocuTrustOfficeScanner
-- `ScanFileContentAsync`: Macro and DDE detection.
-- `GetPageAsync`: Content extraction.
+Both return `Task<DocuTrustFileCheckResult>`.
+
+`DocuTrustContentScanner` has two constructors: one without parameters for the default limits, and one that takes `DocuTrustScanOptions`.
+
+## DocuTrustFileCheckResult
+
+Namespace `DocuTrust.Core.Models`.
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `IsClean` | `bool` | The verdict. `true` only when the whole file was scanned and nothing was found. |
+| `IsScanned` | `bool` | The scan looked at the content and reached a verdict. |
+| `IsEncrypted` | `bool` | The document is encrypted. |
+| `Message` | `string?` | A fixed text that explains the result. |
+| `Page` | `string?` | Reserved. A content scan leaves it `null`. |
+| `EncryptionPermissions` | `bool` | Reserved. Always `false`. |
+
+## DocuTrustScanOptions
+
+Namespace `DocuTrust.Core.Models`. New in 1.3.0. A setter throws `ArgumentOutOfRangeException` for a value that would switch the limit off.
+
+| Property | Type | Default | Allowed |
+| --- | --- | --- | --- |
+| `MaxFileSizeBytes` | `long` | 100 MB | 1 byte to 150 MB |
+| `MaxDecompressedBytes` | `long` | 256 MB | Above 0 |
+| `ScanTimeout` | `TimeSpan` | 2 minutes | Above 0, up to 1 day |
+
+## DocuTrustValidationException
+
+Namespace `DocuTrust.Exceptions`. Thrown when a check could not run: a null argument, a missing file, a directory instead of a file, or a read error. `Message` is a fixed text without file names or paths; the cause is in `InnerException`.
+
+A cancelled token gives an `OperationCanceledException` instead.

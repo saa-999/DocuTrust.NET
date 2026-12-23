@@ -42,14 +42,20 @@ Empirical probes run before the fixes (scratch program, not committed):
 | Severity | Total | Fixed | Not an issue | Open – Recommendation |
 | --- | --- | --- | --- | --- |
 | Critical | 0 | 0 | 0 | 0 |
-| High | 13 | 13 | 0 | 0 |
-| Medium | 16 | 16 | 0 | 0 |
-| Low | 12 | 12 | 0 | 0 |
-| Info | 5 | 1 | 3 | 1 |
-| **Total** | **46** | **42** | **3** | **1** |
+| High | 23 | 23 | 0 | 0 |
+| Medium | 23 | 23 | 0 | 0 |
+| Low | 15 | 15 | 0 | 0 |
+| Info | 5 | 2 | 3 | 0 |
+| **Total** | **66** | **63** | **3** | **0** |
 
-DT-044 to DT-047 were added in December 2026 on `fix/security-hardening-2026-12`, against `c71aca7`. DT-043 is
-not used here; it belongs to the PDF decompression change in PR #2, which was reverted.
+DT-044 to DT-047 were added in December 2026 on `fix/security-hardening-2026-12`, against `c71aca7`. DT-043 was
+merged and reverted in November 2026 and is restored for 1.3.0. DT-048 to DT-066 come from a second review in December
+2026, on `security/hardening-and-performance`, against `62c6b5f` (1.2.0). Their new tests were run against the old code to
+see them fail, and the Office scanner was checked with 17 files written by Word, Excel and PowerPoint. DT-062 to DT-064 were found by
+fuzzing. After the fix, more than 700,000 damaged PDF files and 100,000 damaged Office files were scanned without a crash,
+an exception or a scan over 1.5 seconds. The same fuzzer ends the process of the old code within seconds.
+DT-065 and DT-066 were found by reviewing the finished changes. How Word reads each field form was measured with Word itself.
+With these two fixes, another 340,000 damaged PDF files and 117,000 damaged Office files caused no crash and no exception.
 
 The custom pool (`DoucTrustMemoryPool`, `IMemoryPool`) is deleted. All buffering uses
 `ArrayPool<byte>.Shared` through `PooledChunkReader` (64 KB windows plus keyword overlap, explicit counts, one
@@ -99,13 +105,33 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 | DT-037 | `FileSize` constants use `int` arithmetic | Info | Fixed |
 | DT-038 | CI never runs tests (and cannot read `.slnx` with SDK 8) | Low | Fixed |
 | DT-039 | No scan time limits | Medium | Fixed |
-| DT-040 | Content scanners are internal; public API only checks magic bytes | Info | Open – Recommendation |
+| DT-040 | Content scanners are internal; public API only checks magic bytes | Info | Fixed |
 | DT-041 | XML parsing: DTD/XXE settings | Info | Not an issue |
 | DT-042 | Thread safety of shared instances (other than the pool) | Info | Not an issue |
+| DT-043 | PDF decompression bomb: compressed streams decoded without size limits | High | Fixed |
 | DT-044 | Validator lets ZipArchive load any number of directory records | Medium | Fixed |
 | DT-045 | Client file name may contain a folder path | Medium | Fixed |
 | DT-046 | Windows device names accepted as upload names | Low | Fixed |
 | DT-047 | Server script extension hidden before the real one (`shell.php.pdf`) | Medium | Fixed |
+| DT-048 | Indirect PDF values are not resolved before they are judged | High | Fixed |
+| DT-049 | Link checks compare spelling, not what the link opens | Medium | Fixed |
+| DT-050 | The word `stream` in a comment or string blinds the raw PDF scan | Medium | Fixed |
+| DT-051 | PDF constructs that load other files are not checked | Medium | Fixed |
+| DT-052 | Compressed PDF objects outside the walk are not scanned | Medium | Fixed |
+| DT-053 | Packages that Office and the scanner read differently | High | Fixed |
+| DT-054 | Imported content (`altChunk`) is not inspected | High | Fixed |
+| DT-055 | ActiveX controls, ribbon callbacks and auto-refreshing connections | Medium | Fixed |
+| DT-056 | Targets of Word field codes are not checked | Medium | Fixed |
+| DT-057 | Embedded OLE objects are searched for names instead of read | High | Fixed |
+| DT-058 | Legacy Office files are judged by keywords | High | Fixed |
+| DT-059 | Client file names with deceptive characters | Low | Fixed |
+| DT-060 | The expected extension `.jpeg` refuses every file | Low | Fixed |
+| DT-061 | PowerPoint encryption marker swapped | High | Fixed |
+| DT-062 | A small PDF overflows the stack of the parser and ends the process | High | Fixed |
+| DT-063 | A small PDF keeps the parser busy for minutes or fills the memory | High | Fixed |
+| DT-064 | Damaged PDF files cause an exception instead of a verdict | Low | Fixed |
+| DT-065 | Word field codes that Word reads differently hide DDE | High | Fixed |
+| DT-066 | PDF objects with several values hide a link target | Medium | Fixed |
 
 ---
 
@@ -271,7 +297,7 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 - Location: src/DocuTrust/Core/Services/DocuTrustOfficeScanner.cs:80-83, :272-327 (`ScanLegacyOfficeAsync`)
 - Description: Password-protected `.docx/.xlsx/.pptx` are CFB containers (`EncryptionInfo` + `EncryptedPackage`), so they take the legacy keyword path. Their content is ciphertext, no keyword matches, and the result is `IsClean = true`, `IsEncrypted = false`. RC4/CryptoAPI-encrypted `.doc` (`fEncrypted` FIB flag), `.xls` (`FILEPASS` record) and `.ppt` (`EncryptedSummary`) behave the same.
 - Attack scenario / PoC: password-protect a macro-enabled `.docm` and upload it; the victim is given the password in the lure → *"Legacy heuristics passed."*.
-- Fix: New bounded `CompoundFileInspector` (BCL only) parses the CFB header, FAT/DIFAT, directory and mini stream and reports `Encrypted` for: encrypted OOXML (`EncryptionInfo`/`EncryptedPackage` streams), Word `FibBase.fEncrypted`, an Excel `FILEPASS` record after `BOF`, and a PowerPoint `CurrentUserAtom.headerToken` of `0xE391C05F`. Every sector/directory chain uses a visited set and a hard iteration cap; any structural oddity yields `Unreadable` and the raw heuristic scan still runs. Encrypted files return `IsClean = false`, `IsEncrypted = true`, `IsScanned = false`. For non-seekable streams, and for OLE objects embedded in OOXML, the `EncryptedPackage`/`EncryptionInfo` stream names are matched by the keyword scanner (UTF-16LE). Follow-up: stream chains are read only up to the prefix that is inspected (16 bytes / 4 KB / 64 bytes) instead of being materialised whole. The loop guards were reviewed but deliberately not exercised with crafted cyclic files (see Residual risks).
+- Fix: New bounded `CompoundFileInspector` (BCL only) parses the CFB header, FAT/DIFAT, directory and mini stream and reports `Encrypted` for: encrypted OOXML (`EncryptionInfo`/`EncryptedPackage` streams), Word `FibBase.fEncrypted`, an Excel `FILEPASS` record after `BOF`, and a PowerPoint `CurrentUserAtom.headerToken` (the value used here was wrong, see DT-061). Every sector/directory chain uses a visited set and a hard iteration cap; any structural oddity yields `Unreadable` and the raw heuristic scan still runs. Encrypted files return `IsClean = false`, `IsEncrypted = true`, `IsScanned = false`. For non-seekable streams, and for OLE objects embedded in OOXML, the `EncryptedPackage`/`EncryptionInfo` stream names are matched by the keyword scanner (UTF-16LE). Follow-up: stream chains are read only up to the prefix that is inspected (16 bytes / 4 KB / 64 bytes) instead of being materialised whole. The loop guards were reviewed but deliberately not exercised with crafted cyclic files (see Residual risks).
 - Regression test: OfficeEncryptionTests (10 cases: password-protected OOXML on seekable and non-seekable streams; encrypted .doc/.xls/.ppt; unencrypted .doc/.xls/.ppt stay clean; embedded encrypted package inside a .docx). Fixtures are written by the test helper `CfbBuilder` (valid acyclic CFB v3). Follow-up: CompoundFileInspectorTests.Inspect_LargeWordStream_ReadsOnlyThePrefix; CompoundFileInspectorTests.Inspect_GarbageAfterMagic_IsUnreadableNotEncrypted.
 - Status: Fixed
 - Commit: `1ecb7e5`, `ba51033` (fix, then prefix-only follow-up)
@@ -548,7 +574,7 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 - Attack scenario / PoC: a consumer relies on `ValidateFileAsync(file, ".docx")` to block macro documents → macros are accepted.
 - Fix: Not changed. Exposing the scanners is an API design decision (new public interface, options and result semantics) that the owner should make; it is additive and therefore non-breaking. Recommended shape: a public `IDocuTrustContentScanner` with `ScanAsync(IFormFile, CancellationToken)` returning `DocuTrustFileCheckResult`, registered by `AddDocuTrust`, plus a public options type for the limits in `FileSize`. Until then the README should state that `IDocuTrustFileValidator` identifies file types only. The XML docs of `ValidateFileAsync` now say so (DT-034).
 - Regression test: n/a
-- Status: Open – Recommendation
+- Status: Fixed in 1.3.0 by `IDocuTrustContentScanner` (tests: ContentScannerTests, commit `de2b84f`)
 - Commit: `4f947ad` (log entry only; no code change)
 
 ### DT-041 — XML parsing: DTD/XXE settings
@@ -572,6 +598,16 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 - Regression test: ConcurrencyTests.SharedInstances_ConcurrentMixedInputs_EachGetsCorrectVerdict (200 concurrent calls on single instances of both scanners and the validator, mixed clean/malicious inputs)
 - Status: Not an issue
 - Commit: `92f45b7` (test only)
+
+### DT-043 — PDF decompression bomb: compressed streams decoded without size limits
+- Severity: High
+- CWE: CWE-409 (Improper Handling of Highly Compressed Data), CWE-400
+- Location: src/DocuTrust/Core/Services/DocuTrustPdfScanner.cs (`ScanCoreAsync`, `PdfDocument.Open` with default `ParsingOptions`)
+- Description: PdfPig decodes every filtered stream (object streams, cross-reference streams, page content streams, fonts, chained filters such as `[/FlateDecode /FlateDecode]`) into one in-memory buffer, with no size, budget or ratio limit. The 150 MB file-size cap does not bound the decoded size: Flate reaches about 1000:1, so a 150 MB upload can demand about 150 GB. The Office scanner has had these limits since DT-009; the PDF scanner had none. The structural walk resolves objects inside object streams and text extraction parses content streams, so both scan paths decode attacker data.
+- Attack scenario / PoC: a 1 MB PDF whose object stream (or page content stream) inflates to 1 GB of spaces. Before the fix, `ScanFileContentAsync` and `GetPageAsync` inflated the whole gigabyte and then reported the file as **clean** (`PdfDecompressionBombTests` failed 7 of 11 against the old code). A few concurrent uploads exhaust memory. RunLength (128:1) and LZW streams give the same result with different encodings.
+- Fix: New `PdfDecodeLimiter`, a PdfPig `IFilterProvider` passed through `ParsingOptions.FilterProvider`, wraps every filter and measures the decoded size **before** PdfPig decodes: Flate is inflated into a reused 80 KB buffer and counted (both zlib framings, the larger count wins); LZW and RunLength are counted from their codes without producing output; ASCIIHex/ASCII85 use their fixed bounds. A stream is refused when it exceeds `FileSize.MaxPdfStreamBytes` (64 MB), when the document exceeds the shared 256 MB budget (`MaxTotalUncompressedBytes`), or when a stream over 1 MB exceeds 100:1 (the same ratio rule as Office). Bitmap codecs that allocate from attacker-supplied dimensions (CCITTFax, JBIG2) are never needed to scan or extract text and are refused. Each check runs per filter stage, so chained filters are bounded at every layer. The first violation is recorded, and the scanner checks it after `PdfDocument.Open`, after the structural walk and after text extraction, because PdfPig's lenient parser can swallow the exception and continue without the stream (which would hide its objects). A violation returns `IsClean = false` with a constant message. Limits are configurable through the internal `PdfScanLimits`.
+- Regression test: PdfDecompressionBombTests.Scan_ObjectStreamBomb_FailsClosedWithoutInflating (1 GB bomb, allocation stays under 200 MB); PdfDecompressionBombTests.GetPage_ContentStreamBomb_FailsClosedWithoutInflating (single page and all pages); PdfDecompressionBombTests.GetPage_ChainedFlateBomb_FailsClosed; PdfDecompressionBombTests.GetPage_RunLengthBomb_FailsClosed; PdfDecompressionBombTests.Scan_TotalDecodedBudgetExceeded_FailsClosed; PdfDecompressionBombTests.Scan_ThreatInObjectStreamOverLimit_IsNotClean; PdfDecompressionBombTests.Scan_HighlyCompressedLargeStream_FailsClosed; PdfDecodeLimiterTests.Lzw_EstimateCoversActualOutput (the LZW count equals PdfPig's real output: a limit at the exact size passes, one byte less is refused); PdfDecodeLimiterTests.Lzw_Bomb_RefusedBeforeDecoding; PdfDecodeLimiterTests.Flate_ExactLimit_Passes_AndOneByteLess_IsRefused; PdfDecodeLimiterTests.BitmapCodecs_AreRefused; PdfDecodeLimiterTests.AfterViolation_EveryLaterDecodeIsRefused; no false positives: PdfDecompressionBombTests.GetPage_OrdinaryCompressedPdf_IsCleanAndExtractsText, GetPage_FlateCompressedObjectStream_IsClean, GetPage_ModestTextContentStream_IsClean (2 MB realistic content stream)
+- Status: Fixed
 
 ### DT-044 — Validator lets ZipArchive load any number of directory records
 - Severity: Medium
@@ -636,13 +672,224 @@ array. Every commit is local on `security/audit-2026-10`; **nothing was pushed**
 - Status: Fixed
 - Commit: `f56d32a`
 
+### DT-048 — Indirect PDF values are not resolved before they are judged
+- Severity: High
+- CWE: CWE-184, CWE-693
+- Location: PdfThreatRules.cs, DocuTrustPdfScanner.cs
+- Description: Any PDF value may be a reference to another object. The rules read `/S`, `/Subtype`, `/URI` and similar keys only when the value was written in place, so `/S 7 0 R` with `/JavaScript` in object 7 was not recognised by the structural walk.
+- Attack scenario / PoC: an `/OpenAction` whose `/S` and `/JS` values sit in compressed objects.
+- Fix: New `PdfObjectResolver` resolves every value that decides a verdict. Loops and overly long reference chains are refused.
+- Regression test: PdfIndirectValueTests
+- Status: Fixed
+- Commit: `e457fd5`
+
+### DT-049 — Link checks compare spelling, not what the link opens
+- Severity: Medium
+- CWE: CWE-184, CWE-20
+- Location: OfficePackageInspector.cs, PdfThreatRules.cs
+- Description: PDF actions and OOXML relationships each had their own string checks. Leading white space, control characters, `/\host` and percent-encoding hid `file:` and UNC targets from them.
+- Attack scenario / PoC: a relationship target of `%5C%5Chost%5Cshare`; opening the document sends the Windows login to that host.
+- Fix: `LinkRules` is the only rule for all formats. It ignores white space, control and invisible characters, treats both slashes alike and undoes percent-encoding. Allowed schemes: `http`, `https`, `mailto`, `tel`.
+- Regression test: LinkRulesTests, OfficeRelationshipTests
+- Status: Fixed
+- Commit: `673d9fe`
+
+### DT-050 — The word `stream` in a comment or string blinds the raw PDF scan
+- Severity: Medium
+- CWE: CWE-436
+- Location: PdfRawScanner.cs
+- Description: The raw scan skipped everything after the word `stream`, also when it stood in a comment or a string. Objects after it, and a ZIP archive appended to the file, were not seen.
+- Attack scenario / PoC: `% stream` before an unreferenced JavaScript object or before an appended archive.
+- Fix: A stream body starts only where a parser would start one, and ends at `endstream` or at the next object header. The result does not depend on how the input is split into windows.
+- Regression test: PdfStreamBoundaryTests, PdfRawScannerChunkTests
+- Status: Fixed
+- Commit: `cdff402`
+
+### DT-051 — PDF constructs that load other files are not checked
+- Severity: Medium
+- CWE: CWE-200, CWE-829
+- Location: PdfThreatRules.cs, PdfStructureWalker.cs, PdfRawScanner.cs
+- Description: A document base URI, `/Thread` actions that name another file, file specifications on a network share and stream data in an external file (`/F`) were accepted.
+- Attack scenario / PoC: `/URI << /Base (file://host/) >>` turns every relative link of the document into a file on that host.
+- Fix: All four are judged by `LinkRules` or refused.
+- Regression test: PdfRemoteResourceTests, PdfStreamBoundaryTests
+- Status: Fixed
+- Commit: `e457fd5`, `cdff402`
+
+### DT-052 — Compressed PDF objects outside the walk are not scanned
+- Severity: Medium
+- CWE: CWE-693
+- Location: PdfObjectStreamScanner.cs (new)
+- Description: Objects in object streams were seen only by the walk from the catalog. The walk leaves out some subtrees and cannot reach objects that nothing refers to.
+- Attack scenario / PoC: a script in a compressed object that only the structure tree refers to.
+- Fix: Every object stream gets the same name scan as the raw bytes, within the decompression budget of DT-043.
+- Regression test: PdfObjectStreamNameTests
+- Status: Fixed
+- Commit: `9a5aef8`
+
+### DT-053 — Packages that Office and the scanner read differently
+- Severity: High
+- CWE: CWE-436
+- Location: OfficePackageInspector.cs, PackageModel.cs
+- Description: Two ZIP entries with one name, parts stored in pieces (`[0].piece`), percent-encoded part names and padded relationship attributes let the checks look at one thing while Office loads another.
+- Attack scenario / PoC: two entries named `word/document.xml`, the first clean and the second with a DDE field.
+- Fix: Duplicate names (compared as Office does) and parts in pieces are refused. Part names and relationship attributes are normalised before they are compared.
+- Regression test: OfficePackageStructureTests
+- Status: Fixed
+- Commit: `1645853`
+
+### DT-054 — Imported content (`altChunk`) is not inspected
+- Severity: High
+- CWE: CWE-829
+- Location: OfficePackageInspector.cs
+- Description: Word turns the target of an `altChunk` relationship into document content when the file is opened. HTML, MHT and RTF targets were accepted without a look inside.
+- Attack scenario / PoC: a `.docx` with an RTF part that carries an Equation Editor object.
+- Fix: Only a nested Office package is accepted, and it is inspected like the outer one. RTF is refused anywhere in a package.
+- Regression test: OfficeActiveContentTests
+- Status: Fixed
+- Commit: `1645853`
+
+### DT-055 — ActiveX controls, ribbon callbacks and auto-refreshing connections
+- Severity: Medium
+- CWE: CWE-829
+- Location: OfficePackageInspector.cs, OfficeXmlContentScanner.cs
+- Description: An earlier recommendation: these were not analysed.
+- Attack scenario / PoC: a workbook whose connection has `refreshOnLoad="1"` and a web query to a host of the attacker.
+- Fix: ActiveX parts and relationships, custom ribbon parts that name a macro, and connections that refresh without a click are refused. Web queries are judged by `LinkRules`.
+- Regression test: OfficeActiveContentTests
+- Status: Fixed
+- Commit: `1645853`
+
+### DT-056 — Targets of Word field codes are not checked
+- Severity: Medium
+- CWE: CWE-200, CWE-829
+- Location: FieldInstruction.cs (new)
+- Description: Only DDE fields were looked at. A network path that is refused in a relationship was accepted in `INCLUDEPICTURE`, `INCLUDETEXT`, `LINK`, `RD` and `HYPERLINK`.
+- Attack scenario / PoC: an `INCLUDEPICTURE` field with a UNC path loads the picture, and sends the Windows login, when the document is opened.
+- Fix: Each field has a rule for where its target is and what it may open. A target computed by a nested field, and `DATABASE` fields, are refused.
+- Regression test: OfficeFieldLinkTests
+- Status: Fixed
+- Commit: `b66c83b`
+
+### DT-057 — Embedded OLE objects are searched for names instead of read
+- Severity: High
+- CWE: CWE-693
+- Location: OfficePackageInspector.cs, CompoundFileInspector.cs, CompoundFile.cs (new)
+- Description: OLE objects inside a package were searched for a few stream names. Linked objects (URL and script monikers), classes that are known to be abused, and documents with macros nested in the object were not found.
+- Attack scenario / PoC: an OLE link object with a URL moniker to a script, the technique of CVE-2017-0199.
+- Fix: `CompoundFile` reads the structure within fixed bounds; class identifiers, streams and embedded documents are judged. An object that cannot be read is refused.
+- Regression test: OleObjectStructureTests, CompoundFileInspectorTests
+- Status: Fixed
+- Commit: `ff8f9ad`
+
+### DT-058 — Legacy Office files are judged by keywords
+- Severity: High
+- CWE: CWE-693, CWE-184
+- Location: DocuTrustOfficeScanner.cs, LegacyWordRules.cs, LegacyExcelRules.cs, LegacyPowerPointRules.cs (new)
+- Description: Excel 4.0 macro sheets, VBA stored without a known name, Word DDE and remote-picture fields, Excel DDE and UNC links, PowerPoint run-program actions and compressed objects in `.ppt` files passed. At the same time any text with the word "Shell" was refused.
+- Attack scenario / PoC: a real `.xls` with a macro sheet, saved by Excel, was reported as clean.
+- Fix: Rules for each format read the records where the program keeps this content. The keyword search stays as a second step for what the structure does not reach. A file whose structure cannot be read is refused.
+- Regression test: LegacyStructureTests, OfficeLegacyScanTests
+- Status: Fixed
+- Commit: `ff8f9ad`
+
+### DT-059 — Client file names with deceptive characters
+- Severity: Low
+- CWE: CWE-451, CWE-20
+- Location: DocuTrustFileScanner.cs
+- Description: Names could contain characters that reverse the text on screen, HTML markup and quotes, line separators, and any number of characters.
+- Attack scenario / PoC: a name with U+202E (right-to-left override) before `fdp.exe` is shown as if it ended in `exe.pdf`.
+- Fix: These names, and names over 255 characters, are refused. The marks and joiners that Arabic, Persian and Hebrew names need stay allowed.
+- Regression test: ValidatorFileNameTests
+- Status: Fixed
+- Commit: `d616c16`
+
+### DT-060 — The expected extension `.jpeg` refuses every file
+- Severity: Low
+- CWE: CWE-697
+- Location: DocuTrustFileScanner.cs
+- Description: The detected type is always reported under one spelling, so an expected `.jpeg`, `.tiff`, `.html` or `.mpeg` never matched. This is a functional bug and fails closed.
+- Attack scenario / PoC: none. An application may work around it by dropping the check.
+- Fix: Both spellings match, and spaces around the expected extension are ignored.
+- Regression test: ValidatorTests
+- Status: Fixed
+- Commit: `d616c16`
+
+### DT-061 — PowerPoint encryption marker swapped
+- Severity: High
+- CWE: CWE-697, CWE-636
+- Location: CompoundFileInspector.cs
+- Description: The fix of DT-015 used the two values of `CurrentUserAtom.headerToken` the wrong way round. Every ordinary `.ppt` file was refused as password-protected, and a protected one was not recognised. The test had the same mistake, so it agreed with the code.
+- Attack scenario / PoC: an encrypted `.ppt`, whose content nobody can scan, was treated like a readable one.
+- Fix: `0xF3D1C4DF` marks an encrypted presentation, `0xE391C05F` one that is not. Found by scanning files that PowerPoint itself wrote.
+- Regression test: OfficeEncryptionTests
+- Status: Fixed
+- Commit: `360023b`
+
+### DT-062 — A small PDF overflows the stack of the parser and ends the process
+- Severity: High
+- CWE: CWE-674, CWE-789
+- Location: DocuTrustPdfScanner.cs (every call into PdfPig 0.1.16)
+- Description: While it opens a file, PdfPig expands the page tree and the tree of named destinations by recursion, reads the length of a stream from another object by recursion, and follows an object that is only a reference without a limit. For a cross-reference stream it reserves one row on the stack from the field widths in the file, also when their sum is negative. None of this is needed to find threats. The upgrade of DT-028 fixed other cases.
+- Attack scenario / PoC: a file of about 400 bytes whose name tree lists itself (`/Kids [4 0 R]` in object 4), or with `/W [1 -9 2]`. In .NET a stack overflow cannot be caught, so one upload ends the web server process.
+- Fix: `PdfPreflight` reads the raw bytes first and finds every `/Kids`, every object that is only a reference, and every object stream without a filter. PdfPig sees the file through `PdfParserStream`, which replaces one letter of `/Kids` (same length, so no offset moves) and shows those objects as a name. `PdfTreeCheck` walks both trees without recursion, and `PdfObjectResolver` follows the references, at most eight. `PdfDecodeLimiter` hides `/Kids` in compressed objects and refuses impossible field widths. `PdfParserStream` stops any other recursion that reads the file before the stack is full. Forms that could be read in two ways are refused.
+- Regression test: PdfParserHazardTests, PdfPreflightTests, PdfParserStreamTests, PdfDecodeLimiterTests
+- Status: Fixed. PdfPig's development branch no longer has these problems, but no stable release contains the fixes yet. Update when 0.1.17 is released; the guard can stay as a second line of defence.
+- Commit: `3c05512`
+
+### DT-063 — A small PDF keeps the parser busy for minutes or fills the memory
+- Severity: High
+- CWE: CWE-400, CWE-770
+- Location: DocuTrustPdfScanner.cs, ScanLimits.cs
+- Description: A name tree in which every level lists the next one twice doubles the work with each of its levels, and a loop of 5,000 pages took 11 seconds and 1 GB. PdfPig also makes lists as long as the numbers in `/Index`, `/Size` and `/N` say. The time limit of DT-039 was only checked between the calls into PdfPig, so it could not stop any of them.
+- Attack scenario / PoC: 2 KB with 40 levels need 2^40 steps; `/Index [0 2000000000]` in 471 bytes.
+- Fix: The trees are hidden and checked as in DT-062, where a branch that is reached twice is refused. Declared counts are limited before PdfPig reads them (5,000,000 cross-reference entries for the whole document, 200,000 objects in one object stream). `PdfParserStream` checks the time limit whenever PdfPig reads.
+- Regression test: PdfParserHazardTests.TimeLimit_InterruptsTheParser (the old code was still busy after more than a minute with a limit of 0.3 seconds) and the tests of DT-062
+- Status: Fixed
+- Commit: `3c05512`
+
+### DT-064 — Damaged PDF files cause an exception instead of a verdict
+- Severity: Low
+- CWE: CWE-755
+- Location: DocuTrustPdfScanner.cs (`InspectStructure`)
+- Description: PdfPig reads most objects only when somebody asks for them. An error in such an object came out of `ScanAsync` as `DocuTrustValidationException`, which stands for a failure of the scan and not of the file.
+- Attack scenario / PoC: 300,000 nested arrays in a compressed object. An application that treats the exception as a server error reports a fault that any user can cause.
+- Fix: Every error that the content causes is now the verdict "The PDF file is damaged". Cancellation and errors of the upload itself are still thrown. A stream that cannot seek is refused with `IsScanned = false`.
+- Regression test: PdfParserHazardTests
+- Status: Fixed
+- Commit: `3c05512`, `63eb0ea`
+
+### DT-065 — Word field codes that Word reads differently hide DDE
+- Severity: High
+- CWE: CWE-436, CWE-693
+- Location: OfficeXmlContentScanner.cs, FieldInstruction.cs; new: WordFieldReader.cs, WordHiddenStyles.cs, OfficeXml.cs
+- Description: The scanner joined the text of the `w:instrText` elements and judged the result. Word does more: it also uses ordinary text (`w:t`) in the code, separates words at tabs, line breaks and paragraph marks, and skips deleted, moved and hidden text, unknown elements and the alternatives it does not need. Wherever the two differed, a DDE or remote-file field could be hidden. This also worked in 1.2.0.
+- Attack scenario / PoC: a field whose code `DDEAUTO …` is written in `w:t`, or stands behind a deleted `QUOTE z`, was reported as clean. 19 such forms are in the regression tests. Word's reading of each was measured with harmless `PAGE` and `QUOTE` fields.
+- Fix: `WordFieldReader` rebuilds the code that Word runs. A code with deletions is judged with and without them. A code that is partly hidden, or contains alternatives or unknown elements, has no single meaning and is refused. An attribute counts only in the namespace that Word reads.
+- The same review tightened DT-058: `.doc` fields with padding, nested fields or a target further away than is read, network paths that an `.xls` file stores without encoding, and compound file headers with values that readers interpret differently.
+- Regression test: OfficeFieldEvasionTests, LegacyStructureTests
+- Status: Fixed
+- Commit: `e7c8d2a`, `4c30ec1`
+
+### DT-066 — PDF objects with several values hide a link target
+- Severity: Medium
+- CWE: CWE-436
+- Location: PdfRawScanner.cs, PdfObjectResolver.cs
+- Description: An object must hold one value. When it holds several, PdfPig uses the last one and other readers use the first, so the checks ran on a value that the reader never uses. This also worked in 1.2.0. Dangerous names such as `/Launch` were still found by the raw scan.
+- Attack scenario / PoC: `4 0 obj << /S /URI /URI (file:///…) >> << /S /URI /URI (https://…) >> endobj` was reported as clean.
+- Fix: The raw scan counts the values of every object. More than one, or a dictionary or array that is still open at the end, is refused. An object that holds a word instead of a value is refused as damaged.
+- Regression test: PdfAmbiguousObjectTests
+- Status: Fixed
+- Commit: `88f91c4`
+
 ---
 
 ## Breaking changes / Recommendations
 
-No public type, member or signature changed (`IDocuTrustFileValidator`, `DocuTrustValidationResult`,
+1.3.0 adds `IDocuTrustContentScanner`, `DocuTrustContentScanner`, `DocuTrustScanOptions` and an overload of
+`AddDocuTrust`. No existing public type, member or signature changed (`IDocuTrustFileValidator`, `DocuTrustValidationResult`,
 `DocuTrustFileCheckResult`, `DocuTrustValidationException`, `DocuTrustExtensions` are source- and binary-compatible;
-only XML doc comments were added). Package metadata (PackageId, Version, Authors, license) is unchanged. The following
+only XML doc comments changed). The following
 **behaviour** changes are deliberate (fail closed) and should be called out in release notes:
 
 | # | Change | Finding |
@@ -658,54 +905,63 @@ only XML doc comments were added). Package metadata (PackageId, Version, Authors
 | B9 | `ValidateFileAsync` rejects client names with `/` or `\`, including full client paths such as `C:\Users\me\report.pdf`, and names made only of dots and spaces. | DT-045 |
 | B10 | `ValidateFileAsync` rejects Windows device names (`CON.pdf`) and names with a server script extension before the real one (`shell.php.pdf`). | DT-046, DT-047 |
 | B11 | All validator methods reject ZIPs with more than 65,535 entries, and ZIPs whose directory can't be read (these used to come back as `zip`). | DT-044 |
+| B12 | PDF scans fail closed on streams that decode beyond 64 MB, documents that decode beyond 256 MB in total, streams over 1 MB compressed beyond 100:1, and streams that would need the CCITTFax or JBIG2 bitmap codecs. | DT-043 |
+| B13 | Client names over 255 characters, and names with `<`, `>`, `"`, line separators or text-direction overrides, are rejected. | DT-059 |
+| B14 | `.jpeg`, `.tiff`, `.html` and `.mpeg` are accepted as the expected extension. | DT-060 |
+| B15 | More PDF files are flagged: indirect values, base URIs and file references that point to files or network shares, external stream data, names in any compressed object. | DT-048, DT-050..DT-052 |
+| B16 | More Office packages are flagged: duplicate or split parts, imported HTML/MHT/RTF, ActiveX, ribbon callbacks, connections that refresh by themselves, `DATABASE` fields, field targets on a network path. | DT-053..DT-056 |
+| B17 | A legacy Office file is refused when its structure cannot be read, when it is not a Word, Excel or PowerPoint document, or when the stream is not seekable (`IsScanned = false`). | DT-057, DT-058 |
+| B18 | Fewer files are flagged: ordinary `.ppt` files, text with the words `Shell` or `Execute` in `.doc`/`.xls`, and `tel:` links. | DT-049, DT-058, DT-061 |
+| B19 | Building the repository needs the .NET 10 SDK. | – |
+| B20 | Unusual PDF files are refused: page or name trees that contain a loop or more than 1,000 levels, object streams described in an unusual way, and uncompressed object streams in an encrypted file (PyMuPDF can write these). | DT-062, DT-063 |
+| B21 | Files that programs read differently are refused: Word field codes with alternatives, unknown elements or partly hidden text, PDF objects with more than one value, and compound files with unusual header values. | DT-065, DT-066 |
 
-Recommendations (not implemented; additive or outside the library's scope):
+Recommendations (not implemented; additive or outside the library's scope). The earlier ones about a public scanner,
+options, legacy parsing, ActiveX, data connections and pinned actions are done in 1.3.0:
 
-1. **Public content-scanning API (DT-040).** Expose the PDF/Office scanners through a public interface registered by
-   `AddDocuTrust`, and make the README explicit that `IDocuTrustFileValidator` only identifies file types.
-2. **Configurable limits.** Add a public options type (non-breaking) mapping to `OfficeScanLimits`/`PdfScanLimits`
-   and the validator's container limit, so consumers can tune 100/150 MB, the 256 MB budget, page/text caps and the
-   2-minute timeout.
-3. **Isolate parsing.** Run content scans in a separate worker process or container with memory/CPU limits: a stack
+1. **Isolate parsing.** Run content scans in a separate worker process or container with memory/CPU limits: a stack
    overflow or native crash inside a third-party parser cannot be caught in-process (see Residual risks).
-4. **Encrypted PDFs by policy.** Owner-password-only PDFs are decrypted and scanned (`IsEncrypted = true`,
+2. **Encrypted PDFs by policy.** Owner-password-only PDFs are decrypted and scanned (`IsEncrypted = true`,
    `IsClean` from the scan). Deployments that want to reject all encryption should treat `IsEncrypted` as a reject.
-5. **Serving uploads.** Store files under server-generated names, serve them from a separate origin with
+3. **Serving uploads.** Store files under server-generated names, serve them from a separate origin with
    `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`: magic-byte validation cannot rule out
    content-sniffing polyglots of other formats (e.g. PDF + HTML).
-6. **Supply chain.** Pin GitHub Actions to commit SHAs, enable Dependabot, and set `<NuGetAuditMode>all</NuGetAuditMode>`
-   so transitive advisories fail local builds as well as CI. Consider SDK 9.0.200+ (for `.slnx`) or add a `.sln`.
-7. **Legacy Office heuristics.** The keyword list (`Shell`, `Execute`, …) yields false positives on benign text and
-   cannot see compressed VBA source (MS-OVBA). A real VBA/BIFF parser (or an AV engine) would be more precise.
-8. **Further Office policy.** ActiveX controls, Excel data connections with `refreshOnLoad`, and RTF documents (currently
-   rejected as unsupported by the Office scanner) are not specifically analysed.
-9. **Clean-up.** `FileSize.MaxEmbeddedStreamSize` is unused since DT-021 and can be removed.
+4. **Exact VBA analysis.** Every VBA project is refused, whatever its code does. Reading the compressed source (MS-OVBA)
+   would allow a policy for harmless macros.
+5. **Clean-up.** `FileSize.MaxEmbeddedStreamSize` is unused since DT-021 and can be removed.
 
 ## Residual risks
 
 - **Uncatchable failures in third-party parsers.** PdfPig, the OpenXML SDK, System.IO.Packaging and OpenMcdf (via
   FileSignatures) parse hostile input in-process. A `StackOverflowException` or native crash terminates the host and
-  cannot be caught. DT-028/DT-035 remove the known cases; the raw pre-scan keeps obviously hostile PDFs away from
-  PdfPig; only process isolation (Recommendation 3) removes the class.
-- **Timeouts are cooperative.** The 2-minute budget is checked between steps. A single long synchronous call into
-  PdfPig (`PdfDocument.Open`, page parsing) or the OpenXML SDK cannot be interrupted mid-call.
-- **PDF parser differentials.** The structural walk sees the document as PdfPig parses it (lenient mode). Objects in
-  compressed object streams are only visible to that walk; the raw scan skips stream bodies, and a fake
-  `stream`…`endstream` region can blind the raw scan (the structural walk still applies). Objects reachable only
-  through skipped subtrees (`/Contents`, `/Resources`, fonts, `/StructTreeRoot`) are not walked because readers do not
-  execute actions found there.
+  cannot be caught. DT-028, DT-035 and DT-062 remove the known cases; only process isolation (Recommendation 1) removes
+  the class.
+- **Timeouts are cooperative.** The 2-minute budget is checked between steps and whenever PdfPig reads the file
+  (DT-063). A long calculation inside PdfPig that reads nothing, or a call into the OpenXML SDK, cannot be interrupted.
+- **PDF parser differentials.** The structural walk sees the document as PdfPig parses it (lenient mode). Another reader
+  can repair a damaged file in another way. The raw scan and the scan of all compressed objects (DT-050, DT-052) reduce
+  this, because they do not depend on how objects are linked. Behaviour in Adobe Acrobat was not tested.
 - **PDF false positives (fail closed).** The raw scan flags dangerous names anywhere outside stream bodies, so a benign
-  PDF that uses e.g. `/JS` or `/AA` as a resource name, or in a comment or string, is rejected.
+  PDF that uses e.g. `/JS` or `/AA` as a resource name, or in a comment or string, is rejected. So is a PDF whose
+  uncompressed page text contains `/First` followed by a number (DT-062).
 - **Dangling references** are recognised through PdfPig's exception message text. If a future PdfPig changes that
   message, such PDFs fail closed (no fail-open).
 - **Decryptable encrypted PDFs:** strings and streams are encrypted, so the raw scan only sees dictionary keys; the
   structural walk sees decrypted objects through PdfPig.
-- **Legacy Office:** detection is heuristic (keywords, stream names, encryption flags). XLM macros in BIFF8 `.xls`
-  are not parsed. The CFB reader's loop guards (visited sets, iteration caps) were reviewed but deliberately not
-  exercised with crafted cyclic files.
+- **Legacy Office:** not covered are field instructions that a fast-saved `.doc` stores in several pieces (the piece table is
+  not followed), hyperlink targets in the property streams, and WordBasic macros of Word 95 and older. Deleted or hidden text
+  inside a `.doc` field code is judged like any other text, because the formatting data is not read, so it can still
+  disguise the name of a field.
+- **Attached templates:** any external template is refused, also one on a local drive. Documents made from some of
+  Word's own templates (Origin and Adjacency letters) have such a link.
+- **Office add-ins:** task-pane web extensions are not judged.
+- **PDF decoding cost:** the decompression limits bound memory, not CPU. Each Flate stream is inflated once to
+  measure it and again by PdfPig, so within the 256 MB budget a scan can spend up to about twice the inflation
+  time. Image filters other than CCITTFax/JBIG2 (DCT, JPX) are passed through unchanged; DocuTrust never asks
+  PdfPig for decoded image data.
 - **ZIP:** .NET 8's `ZipArchive` truncates inflation at the declared size (verified on runtime 8.0.31). DocuTrust
   does not rely on this: `BoundedReadStream` counts real bytes.
 - **Paths:** a local attacker who can swap a file between the `stat` and `open` calls (TOCTOU) can still present a
   FIFO; symlinks are followed by design; traversal and UNC paths remain the caller's responsibility (documented).
-- **Type validation is not content validation:** `IDocuTrustFileValidator` identifies formats; it does not detect
-  macros, scripts or polyglots of other formats.
+- **Type validation is not content validation:** `IDocuTrustFileValidator` identifies formats; use
+  `IDocuTrustContentScanner` for macros and scripts. Neither detects polyglots of other formats, such as PDF + HTML.

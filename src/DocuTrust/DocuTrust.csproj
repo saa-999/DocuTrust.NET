@@ -1,15 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
 
     <PackageId>DocuTrust.NET</PackageId>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
     <Authors>Saud Saad Al-Rashidi</Authors>
-    <Description>A professional file security validation library for ASP.NET Core.</Description>
-    <PackageTags>file;security;validation;aspnetcore;docutrust</PackageTags>
+    <Description>Checks what an uploaded file really is, and scans PDF, Word, Excel and PowerPoint files for macros, scripts and other active content. For ASP.NET Core.</Description>
+    <PackageTags>file;security;validation;upload;scanner;pdf;office;macro;aspnetcore;docutrust</PackageTags>
     
     <RepositoryType>git</RepositoryType>
     <RepositoryUrl>https://github.com/saa-999/DocuTrust.NET</RepositoryUrl>
@@ -18,7 +18,7 @@
     <PackageLicenseFile>LICENSE</PackageLicenseFile>
     
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>Upload name checks now reject folder paths (../, /, \), Windows device names such as CON.pdf, and a server script extension before the real one, such as shell.php.pdf. ZIP files with more than 65,535 entries, or with a directory that can't be read, are rejected before format detection.</PackageReleaseNotes>
+    <PackageReleaseNotes>Content scanning is now public: IDocuTrustContentScanner finds macros, scripts and other active content in PDF, Word, Excel and PowerPoint files, with limits you can set. 19 security fixes, fewer false alarms on .doc, .xls and .ppt files, faster scans of large files, and a build for .NET 10. Some files and file names that passed before are refused now. See https://github.com/saa-999/DocuTrust.NET/blob/main/CHANGELOG.md</PackageReleaseNotes>
     <PackageIcon>icon.png</PackageIcon>
 
     <GenerateDocumentationFile>true</GenerateDocumentationFile>

@@ -77,6 +77,22 @@ public class OfficeRelationshipTests
         Assert.Contains("scheme", result.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    // DT-049: white space, slash style and percent-encoding hid the same targets from the old string checks.
+    [Theory]
+    [InlineData(" file:///c:/placeholder")]
+    [InlineData("%66ile:///c:/placeholder")]
+    [InlineData(@"/\placeholder-host/share")]
+    [InlineData(" \\\\placeholder-host\\share")]
+    [InlineData("%5C%5Cplaceholder-host%5Cshare")]
+    public async Task ModernScan_DisguisedHyperlinkTarget_IsDetected(string target)
+    {
+        var builder = OoxmlBuilder.Word().Rel("word/document.xml", "rIdD", HyperlinkRel, target, external: true);
+
+        var result = await Scan(builder);
+
+        Assert.False(result.IsClean);
+    }
+
     [Fact]
     public async Task ModernScan_ExternalOleObject_IsDetected()
     {

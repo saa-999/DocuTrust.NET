@@ -63,7 +63,7 @@ public class OfficeTextExtractionTests
     [Fact]
     public async Task GetPage_LegacyTextBeyondLimit_FailsClosed()
     {
-        var result = await GetPage(TestFiles.Cfb(8192), "a.doc", new OfficeScanLimits { MaxExtractedTextChars = 100 });
+        var result = await GetPage(CfbBuilder.Word(TestFiles.Ascii(new string('x', 500))).Build(), "a.doc", new OfficeScanLimits { MaxExtractedTextChars = 100 });
 
         Assert.False(result.IsClean);
         Assert.Null(result.Page);
