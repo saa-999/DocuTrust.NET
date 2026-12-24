@@ -8,18 +8,24 @@
 
 <p align="center">
   <a href="https://www.nuget.org/packages/DocuTrust.NET/"><img src="https://img.shields.io/nuget/v/DocuTrust.NET.svg" alt="NuGet"></a>
+  <a href="https://www.nuget.org/packages/DocuTrust.NET/"><img src="https://img.shields.io/nuget/dt/DocuTrust.NET.svg" alt="NuGet downloads"></a>
   <img src="https://img.shields.io/badge/.NET-8.0%20%7C%2010.0-512BD4.svg" alt=".NET 8.0 and 10.0">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://github.com/saa-999/DocuTrust.NET/actions/workflows/build.yml"><img src="https://github.com/saa-999/DocuTrust.NET/actions/workflows/build.yml/badge.svg" alt="Build"></a>
 </p>
 
 <p align="center">
-  <a href="assets/docutrust-promo.mp4">
-    <img src="assets/docutrust-preview.gif" alt="DocuTrust.NET 1.2.0 release video" width="640">
-  </a>
-  <br>
-  <sub>Click the preview to watch the full video.</sub>
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-the-scan-refuses">What it refuses</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#limitations">Limitations</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
+
+```bash
+dotnet add package DocuTrust.NET
+```
 
 ## What is DocuTrust.NET?
 
@@ -29,6 +35,19 @@ An upload form that accepts "PDF only" has two questions to answer, and DocuTrus
 2. **Is it safe to open?** The content scanner looks inside PDF, Word, Excel and PowerPoint files for things that act by themselves: scripts, macros, embedded programs, remote templates, and links that leak credentials.
 
 Both fail closed: a file that is damaged, encrypted, too large or cannot be read never passes. DocuTrust.NET works with `IFormFile`, streams and file paths, and it runs inside your process, so no file is sent anywhere.
+
+## See it in action
+
+| Upload | Validator (`.pdf` or `.docx` expected) | Content scanner |
+| --- | --- | --- |
+| A real, ordinary `report.pdf` | passes | clean |
+| A PNG renamed to `report.pdf` | **refused**: it is not a PDF | not reached |
+| `shell.php.pdf` | **refused**: deceptive file name | not reached |
+| A PDF that runs JavaScript | passes: it is a real PDF | **refused** |
+| A `.docx` with a DDE field | passes: it is a real Word file | **refused** |
+| A PDF that needs a password | passes | **refused**: nobody can look inside |
+
+The last three rows are why checking the type alone is not enough.
 
 ## What's new in 1.3.0
 
@@ -44,7 +63,7 @@ Some files that used to pass are refused now. Read the [changelog](CHANGELOG.md)
 ## Installation
 
 ```bash
-dotnet add package DocuTrust.NET
+dotnet add package DocuTrust.NET --version 1.3.0
 ```
 
 The package targets `net8.0` and `net10.0` and uses the `Microsoft.AspNetCore.App` shared framework. Microsoft's support for .NET 8 ended in November 2026, so prefer .NET 10 for a new app.
