@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org/). Codes such as DT-053 point to the entry in [SECURITY_FINDINGS.md](SECURITY_FINDINGS.md).
 
-## 1.3.0 (not released yet)
+## 1.3.0 (2026-12-24)
 
 ### Before you upgrade
 

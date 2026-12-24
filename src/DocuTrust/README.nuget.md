@@ -15,6 +15,19 @@ An upload form that accepts "PDF only" has two questions to answer, and DocuTrus
 
 Both fail closed: a file that is damaged, encrypted, too large or cannot be read never passes. DocuTrust.NET works with `IFormFile`, streams and file paths, and it runs inside your process, so no file is sent anywhere.
 
+## See it in action
+
+| Upload | Validator (`.pdf` or `.docx` expected) | Content scanner |
+| --- | --- | --- |
+| A real, ordinary `report.pdf` | passes | clean |
+| A PNG renamed to `report.pdf` | **refused**: it is not a PDF | not reached |
+| `shell.php.pdf` | **refused**: deceptive file name | not reached |
+| A PDF that runs JavaScript | passes: it is a real PDF | **refused** |
+| A `.docx` with a DDE field | passes: it is a real Word file | **refused** |
+| A PDF that needs a password | passes | **refused**: nobody can look inside |
+
+The last three rows are why checking the type alone is not enough.
+
 ## What's new in 1.3.0
 
 - **Content scanning is public.** `IDocuTrustContentScanner` gives your code the PDF and Office scanners that used to be internal.
