@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Private security report
+    url: https://github.com/saa-999/DocuTrust.NET/blob/main/SECURITY.md
+    about: Follow the private reporting instructions for vulnerabilities and unsafe acceptance.
+  - name: Usage and API documentation
+    url: https://github.com/saa-999/DocuTrust.NET/blob/main/docs/usage-guide.md
+    about: Check upload validation, supported scanning behavior and limits before reporting an issue.

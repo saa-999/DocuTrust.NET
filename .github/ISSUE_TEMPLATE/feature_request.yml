@@ -1,0 +1,54 @@
+name: Feature request
+description: Propose a file format, scanner capability, API change, or improvement.
+title: "[FEATURE] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search [existing issues](https://github.com/saa-999/DocuTrust.NET/issues) and read the [contribution guide](https://github.com/saa-999/DocuTrust.NET/blob/main/CONTRIBUTING.md).
+
+        A security vulnerability is not a feature request; report it privately using [SECURITY.md](https://github.com/saa-999/DocuTrust.NET/blob/main/SECURITY.md).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - File type validation or format support
+        - Content scanner or detection rule
+        - Public API or configuration
+        - Performance or resource limits
+        - Documentation or developer experience
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and use case
+      description: What real use case is difficult or unsupported today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the outcome you want. Examples of expected inputs, results or API usage are useful.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Existing API, configuration, workaround, or another design.
+  - type: textarea
+    id: impact
+    attributes:
+      label: Security and compatibility considerations (optional)
+      description: Would this change which files pass, resource limits, a public API or an existing result? If unsure, say so.
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution (optional)
+      options:
+        - label: I would be interested in implementing this if the direction is agreed.
