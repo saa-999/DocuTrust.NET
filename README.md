@@ -263,7 +263,7 @@ dotnet run --project samples/BasicUsage
 
 ## Contributing
 
-Issues and pull requests are welcome. You need the .NET 10 SDK and the .NET 8 runtime. Run the tests before you open a pull request:
+Issues and pull requests are welcome. Read the [contribution guide](CONTRIBUTING.md) for the project layout, coding conventions, security requirements and review process. You need the .NET 10 SDK and the .NET 8 runtime. Run the tests before you open a pull request:
 
 ```bash
 dotnet test tests/DocuTrust.UnitTests/DocuTrust.UnitTests.csproj

@@ -1,0 +1,89 @@
+name: Bug report
+description: Report incorrect validation, scanning behavior, or a library error.
+title: "[BUG] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search [existing issues](https://github.com/saa-999/DocuTrust.NET/issues) and check the [documented limitations](https://github.com/saa-999/DocuTrust.NET#limitations) first.
+
+        If an unsafe file passes, a resource limit can be bypassed, the process crashes on untrusted input, or a result reveals private data, follow [SECURITY.md](https://github.com/saa-999/DocuTrust.NET/blob/main/SECURITY.md) instead. Do not publish vulnerability details or attach harmful or confidential files here.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked existing issues and this is not a private security report.
+          required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected component
+      options:
+        - File type or filename validation
+        - PDF content scanning
+        - Modern Office (.docx, .xlsx, .pptx)
+        - Legacy Office (.doc, .xls, .ppt)
+        - Stream, size limits or cancellation
+        - Dependency injection or package installation
+        - Documentation or sample
+        - Other / not sure
+    validations:
+      required: true
+  - type: input
+    id: package-version
+    attributes:
+      label: DocuTrust.NET version
+      placeholder: "1.3.0 or commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: .NET and operating system
+      description: Include the target framework, runtime version and OS. Redact machine names and private paths from any output.
+      placeholder: "net10.0, .NET 10, Linux x64"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should the library return or do?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the relevant result flags, detected extension or MIME type, or sanitized exception. State whether this is a false rejection or another incorrect result. Unsafe acceptance belongs in private reporting.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: A minimal, safe reproduction. Include the API overload used, expected extension, file format, approximate size and relevant scan options where applicable. A small synthetic file or code snippet is useful; do not upload real user documents.
+      placeholder: |
+        1. Register services with AddDocuTrust(...).
+        2. Call the affected validation or scan method.
+        3. Observe the result.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Minimal code (optional)
+      description: Include only the code necessary to reproduce the problem. Remove secrets, document contents and private paths.
+      render: csharp
+  - type: input
+    id: regression
+    attributes:
+      label: Last working version (if known)
+      placeholder: "1.2.0, or not sure"
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context (optional)
+      description: Sanitized logs or an explanation of any workaround. Include a safe sample only if you have permission to share it.
